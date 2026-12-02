@@ -2,8 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """CI helper for the scan-llm workflow (S2.5): scan or decide every skill of one fetch.
 
+    python3 scripts/ci/scan_fetched.py <out-dir> pack <file.tar>       (fetch job)
+    python3 scripts/ci/scan_fetched.py <out-dir> unpack <file.tar>     (scan job)
     python3 scripts/ci/scan_fetched.py <out-dir> scan
     python3 scripts/ci/scan_fetched.py <out-dir> decide --source-id ID
+
+pack/unpack carry the fetch output between jobs as a tar file, so file modes and hidden
+files survive (the content hash covers both). unpack accepts only regular files and
+folders with safe names, within size limits; links and devices are refused.
 
 <out-dir> holds fetch.json and q/ from quarantine_fetch.py (downloaded from the secret-free
 fetch job). Paths are rebuilt from validated fields of fetch.json, never taken from its
@@ -16,8 +22,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
@@ -26,8 +34,51 @@ SHA = re.compile(r"[0-9a-f]{40}")
 PATH = re.compile(r"(?!\.)[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,99}(/(?!\.)[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,99}){0,9}")
 
 
+MAX_MEMBERS = 20000
+MAX_TOTAL = 300 * 1024 * 1024
+MAX_SKILLS = 20
+
+
 class Fail(Exception):
     pass
+
+
+def pack(out: str, tar_path: str) -> None:
+    with tarfile.open(tar_path, "w") as tf:
+        for name in ("fetch.json", "q"):
+            tf.add(os.path.join(out, name), arcname=name, recursive=True)
+
+
+def unpack(out: str, tar_path: str) -> None:
+    if os.path.exists(os.path.join(out, "q")) or os.path.exists(os.path.join(out, "fetch.json")):
+        raise Fail("output folder is not empty")
+    total, count = 0, 0
+    try:
+        with tarfile.open(tar_path, "r:") as tf:
+            members = []
+            for m in tf:
+                count += 1
+                total += m.size
+                if count > MAX_MEMBERS or total > MAX_TOTAL:
+                    raise Fail("archive too large")
+                parts = m.name.split("/")
+                if not (m.isfile() or m.isdir()) or m.name.startswith("/") or ".." in parts or "" in parts[1:-1]:
+                    raise Fail("archive holds a link, device or unsafe name")
+                if parts[0] not in ("fetch.json", "q") or (parts[0] == "fetch.json" and len(parts) > 1):
+                    raise Fail("archive holds an unexpected entry")
+                members.append(m)
+            os.makedirs(out, mode=0o700, exist_ok=True)
+            tf.extractall(out, members=members, filter="data")
+    except (tarfile.TarError, OSError) as e:
+        raise Fail(f"cannot unpack archive ({type(e).__name__})") from None
+
+
+def _no_links(root: str) -> None:
+    for dp, dns, fns in os.walk(root):
+        for n in dns + fns:
+            st = os.lstat(os.path.join(dp, n))
+            if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                raise Fail("quarantine holds a link or special file")
 
 
 def skills(out: str) -> list[tuple[int, str, str]]:
@@ -41,6 +92,13 @@ def skills(out: str) -> list[tuple[int, str, str]]:
             and isinstance(rep.get("commit"), str) and SHA.fullmatch(rep["commit"])
             and isinstance(rep.get("content_hash"), dict) and rep["content_hash"]):
         raise Fail("fetch.json has unexpected content")
+    if len(rep["content_hash"]) > MAX_SKILLS:
+        raise Fail(f"more than {MAX_SKILLS} skills in one fetch")
+    qroot = os.path.join(out, "q")
+    for p in (out, qroot, os.path.join(qroot, rep["id"]), os.path.join(qroot, rep["id"], rep["commit"])):
+        if os.path.islink(p):
+            raise Fail("quarantine path is a link")
+    _no_links(qroot)
     base = os.path.realpath(os.path.join(out, "q", rep["id"], rep["commit"]))
     result = []
     for i, path in enumerate(sorted(rep["content_hash"])):
@@ -65,10 +123,17 @@ def main(argv: list[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("mode", choices=("scan", "decide"))
+    ap.add_argument("mode", choices=("pack", "unpack", "scan", "decide"))
+    ap.add_argument("tarball", nargs="?")
     ap.add_argument("--source-id")
     a = ap.parse_args(argv)
     try:
+        if a.mode in ("pack", "unpack"):
+            if not a.tarball:
+                raise Fail("tar file path required")
+            (pack if a.mode == "pack" else unpack)(a.out, a.tarball)
+            print(f"scan-fetched: {a.mode} done")
+            return 0
         items = skills(a.out)
         for i, path, skill in items:
             scan_out = os.path.join(a.out, f"scan-{i}.json")

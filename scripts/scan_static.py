@@ -148,11 +148,11 @@ def llm_setup(provider: str, source: dict | None = None) -> tuple[dict, str]:
     else:
         env = {"SKILLSPECTOR_PROVIDER": "openai_compatible", "SKILLSPECTOR_COMPAT_API_KEY": DUMMY_KEY,
                "SKILLSPECTOR_COMPAT_BASE_URL": base + "/api/v1"}
-    model = source.get("HDK_LLM_MODEL")
-    if model:
-        if not re.fullmatch(r"[A-Za-z0-9_./:-]{1,100}", model):
-            raise ScanError("HDK_LLM_MODEL is malformed")
-        env["SKILLSPECTOR_MODEL"] = model
+    # One pinned model for every analyzer; the proxy refuses any other model name.
+    model = source.get("HDK_LLM_MODEL") or ""
+    if not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", model):
+        raise ScanError("LLM stage needs HDK_LLM_MODEL (a pinned model name)")
+    env["SKILLSPECTOR_MODEL"] = model
     return env, key
 
 
@@ -237,6 +237,9 @@ def llm_complete(report: dict) -> bool:
     meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
     comp = report.get("analysis_completeness") if isinstance(report.get("analysis_completeness"), dict) else {}
     statuses = comp.get("analyzer_statuses") if isinstance(comp.get("analyzer_statuses"), list) else []
+    ids = [a.get("analyzer_id") for a in statuses if isinstance(a, dict)]
+    if len(ids) != len(set(ids)):
+        return False  # the same analyzer reported twice: do not guess which one is true
     by_id = {a.get("analyzer_id"): a.get("status") for a in statuses if isinstance(a, dict)}
     attempted, succeeded = meta.get("llm_calls_attempted"), meta.get("llm_calls_succeeded")
     if not (_int(attempted, 1, 10**6) is not None and succeeded == attempted):
@@ -309,7 +312,8 @@ def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], pr
                        '"$0" -I /work/relay.py "$1" /work/llm.sock /work/.relay-ready & i=0; '
                        'while [ ! -e /work/.relay-ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; '
                        'shift 1; exec "$@"', probe_python, str(RELAY_PORT), *cmd]
-            with llm_proxy.LlmProxy(proxy[0], proxy[1], os.path.join(work, "llm.sock")) as px:
+            with llm_proxy.LlmProxy(proxy[0], proxy[1], os.path.join(work, "llm.sock"),
+                                    model=(extra_env or {}).get("SKILLSPECTOR_MODEL", "")) as px:
                 rc = _run(prefix + wrapped, _env(extra_env), timeout, work)
                 if stats is not None:
                     stats.update(requests=px.count, refused=px.refused)
@@ -368,7 +372,13 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
         raise ScanError("unexpected skillspector report")
     summary = summarize(report, skill_dir, llm=bool(llm_provider))
     if llm_provider:
-        summary["llm_requests"] = {"sent": stats.get("requests", 0), "refused": stats.get("refused", 0)}
+        sent = stats.get("requests", 0)
+        summary["llm_requests"] = {"sent": sent, "refused": stats.get("refused", 0)}
+        meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
+        ok = meta.get("llm_calls_succeeded")
+        # The report must not claim more successful calls than actually went through the proxy.
+        if not (isinstance(ok, int) and not isinstance(ok, bool) and 1 <= ok <= sent):
+            summary["complete"] = False
     return summary
 
 

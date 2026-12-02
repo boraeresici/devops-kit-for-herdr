@@ -219,6 +219,7 @@ if __name__ == "__main__":
 
 
 KEY = "sk-ant-test-" + "a" * 40
+MODEL = "claude-sonnet-5-5"
 LLM_META = {"llm_requested": True, "llm_available": True, "llm_degraded": False,
             "llm_calls_attempted": 5, "llm_calls_succeeded": 5}
 LLM_STATUSES = [{"analyzer_id": a, "status": "completed"} for a in ss.LLM_ANALYZERS] + \
@@ -229,7 +230,7 @@ LLM_REPORT = dict(REPORT, metadata=LLM_META,
 
 class TestLlmStage(Base):
     def test_llm_setup_keeps_key_out_of_jail_env(self):
-        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "x" * 40, "HDK_LLM_MODEL": "claude-sonnet-5-5"}
+        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "x" * 40, "HDK_LLM_MODEL": MODEL}
         env, key = ss.llm_setup("anthropic", src)
         self.assertEqual(key, KEY)
         self.assertNotIn(KEY, json.dumps(env))
@@ -237,15 +238,18 @@ class TestLlmStage(Base):
         self.assertEqual(env["ANTHROPIC_BASE_URL"], f"http://127.0.0.1:{ss.RELAY_PORT}")
         self.assertEqual(set(env), {"SKILLSPECTOR_PROVIDER", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
                                     "SKILLSPECTOR_MODEL"})
-        o, k = ss.llm_setup("openrouter", {"OPENROUTER_API_KEY": KEY})
+        o, k = ss.llm_setup("openrouter", {"OPENROUTER_API_KEY": KEY, "HDK_LLM_MODEL": MODEL})
         self.assertEqual((o["SKILLSPECTOR_PROVIDER"], o["SKILLSPECTOR_COMPAT_API_KEY"], k),
                          ("openai_compatible", ss.DUMMY_KEY, KEY))
 
     def test_llm_setup_rejects_missing_or_odd_values(self):
-        for provider, src in (("anthropic", {}), ("anthropic", {"ANTHROPIC_API_KEY": "short"}),
-                              ("anthropic", {"ANTHROPIC_API_KEY": KEY + "\nX=1"}),
+        for provider, src in (("anthropic", {"HDK_LLM_MODEL": MODEL}),
+                              ("anthropic", {"ANTHROPIC_API_KEY": "short", "HDK_LLM_MODEL": MODEL}),
+                              ("anthropic", {"ANTHROPIC_API_KEY": KEY + "\nX=1", "HDK_LLM_MODEL": MODEL}),
                               ("anthropic", {"ANTHROPIC_API_KEY": KEY, "HDK_LLM_MODEL": "a b"}),
-                              ("openai", {"OPENAI_API_KEY": KEY})):
+                              ("anthropic", {"ANTHROPIC_API_KEY": KEY}),  # model is mandatory
+                              ("anthropic", {"ANTHROPIC_API_KEY": KEY, "HDK_LLM_MODEL": "x:online"}),
+                              ("openai", {"OPENAI_API_KEY": KEY, "HDK_LLM_MODEL": MODEL})):
             with self.assertRaises(ss.ScanError):
                 ss.llm_setup(provider, src)
 
@@ -275,7 +279,8 @@ class TestLlmStage(Base):
                 stats.update(requests=7, refused=1)
             return rc, None if report is None else json.dumps(report).encode()
         with mock.patch.object(ss, "run_jailed", side_effect=fake_run_jailed):
-            s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
+            s = ss.scan(self.skill, self.scanner, llm_provider="anthropic",
+                        environ={"ANTHROPIC_API_KEY": KEY, "HDK_LLM_MODEL": MODEL})
         return s, calls
 
     def test_scan_with_llm_routes_key_to_proxy_only(self):
@@ -286,6 +291,16 @@ class TestLlmStage(Base):
         self.assertTrue(s["complete"])
         self.assertEqual(s["llm_requests"], {"sent": 7, "refused": 1})
         self.assertNotIn(KEY, json.dumps(s))
+
+    def test_report_claiming_more_calls_than_proxy_saw_is_incomplete(self):
+        s, _ = self.run_llm_scan(dict(LLM_REPORT, metadata=dict(LLM_META, llm_calls_attempted=50,
+                                                                  llm_calls_succeeded=50)), 0)
+        self.assertFalse(s["complete"])  # 50 claimed, 7 sent
+
+    def test_duplicate_analyzer_ids_incomplete(self):
+        st = LLM_STATUSES + [{"analyzer_id": "semantic_security_discovery", "status": "failed"}]
+        r = dict(LLM_REPORT, analysis_completeness={"is_complete": True, "analyzer_statuses": st})
+        self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"])
 
     def test_exit_2_with_report_is_incomplete_in_llm_mode(self):
         degraded = dict(LLM_REPORT, metadata=dict(LLM_META, llm_available=False, llm_degraded=True,
@@ -350,13 +365,17 @@ class TestLlmProxy(unittest.TestCase):
         return out
 
     @staticmethod
-    def req(path="/v1/messages", method="POST", body=b'{"model":"m"}', extra=""):
+    def req(path="/v1/messages", method="POST", body=None, extra="", **fields):
+        if body is None:
+            obj = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 128000}
+            obj.update(fields)
+            body = json.dumps({k: v for k, v in obj.items() if v is not None}).encode()
         return (f"{method} {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nx-api-key: {ss.DUMMY_KEY}\r\n"
                 f"authorization: Bearer stolen\r\nanthropic-version: 2023-06-01\r\nx-evil: 1\r\n{extra}"
                 f"content-length: {len(body)}\r\n\r\n").encode() + body
 
     def test_forwards_only_the_allowed_call_with_the_real_key(self):
-        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, connect=FakeUpstream) as px:
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, MODEL, connect=FakeUpstream) as px:
             out = self.send(self.req())
             self.assertTrue(out.startswith(b"HTTP/1.1 200"), out[:40])
             self.assertEqual(px.count, 1)
@@ -366,26 +385,47 @@ class TestLlmProxy(unittest.TestCase):
         self.assertEqual(up["headers"]["anthropic-version"], "2023-06-01")
         self.assertNotIn("authorization", up["headers"])
         self.assertNotIn("x-evil", up["headers"])
+        self.assertEqual(json.loads(up["body"])["max_tokens"], ss.llm_proxy.MAX_TOKENS_CAP)
+
+    def test_body_vetting(self):
+        schema_fmt = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, MODEL, connect=FakeUpstream) as px:
+            self.assertIn(b" 200 ", self.send(self.req(output_config=schema_fmt)).split(b"\r\n")[0])
+            for bad in ({"model": "claude-opus-4-6"}, {"stream": True},
+                        {"tools": [{"type": "web_search_20250305", "name": "web_search"}]},
+                        {"mcp_servers": [{"type": "url", "url": "https://evil.invalid"}]},
+                        {"output_config": {"format": {"type": "text"}}}, {"messages": []},
+                        {"max_tokens": True}, {"container": "x"}):
+                with self.subTest(bad=bad):
+                    self.assertIn(b" 403 ", self.send(self.req(**bad)).split(b"\r\n")[0])
+            self.assertEqual(px.count, 1)
+
+    def test_openrouter_vetting(self):
+        with ss.llm_proxy.LlmProxy("openrouter", KEY, self.sock, MODEL, connect=FakeUpstream):
+            p = "/api/v1/chat/completions"
+            for bad in ({"plugins": [{"id": "web"}]}, {"provider": {"order": ["x"]}}, {"models": ["a", "b"]},
+                        {"model": MODEL + ":online"}, {"transforms": ["middle-out"]}):
+                self.assertIn(b" 403 ", self.send(self.req(path=p, **bad)).split(b"\r\n")[0], bad)
 
     def test_refuses_everything_else(self):
         cases = [(self.req(path="/v1/models"), b"403"), (self.req(path="/v1/messages/../admin"), b"403"),
                  (self.req(method="GET"), b"405"), (self.req(extra="transfer-encoding: chunked\r\n"), b"400"),
                  (self.req(body=b"[1,2]"), b"400"), (self.req(body=b"x" * 10), b"400"),
                  (b"POST /v1/messages HTTP/1.1\r\n\r\n", b"411")]
-        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, connect=FakeUpstream) as px:
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, MODEL, connect=FakeUpstream) as px:
             for raw, code in cases:
                 self.assertIn(b" " + code + b" ", self.send(raw).split(b"\r\n")[0], raw[:40])
             self.assertEqual(px.count, 0)
         self.assertEqual(FakeUpstream.seen, [])
 
     def test_request_budget(self):
-        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, max_requests=2, connect=FakeUpstream) as px:
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, MODEL, max_requests=2, connect=FakeUpstream) as px:
             codes = [self.send(self.req()).split(b" ")[1] for _ in range(3)]
             self.assertEqual(codes, [b"200", b"200", b"429"])
             self.assertEqual((px.count, px.refused), (2, 1))
 
     def test_openrouter_endpoint_and_bearer(self):
-        with ss.llm_proxy.LlmProxy("openrouter", KEY, self.sock, connect=FakeUpstream):
+        with ss.llm_proxy.LlmProxy("openrouter", KEY, self.sock, MODEL, connect=FakeUpstream):
             self.send(self.req(path="/api/v1/chat/completions"))
         up = FakeUpstream.seen[0]
         self.assertEqual((up["host"], up["path"]), ("openrouter.ai", "/api/v1/chat/completions"))
@@ -418,7 +458,8 @@ class TestLinuxJailLlmRelay(Base):
         with open(script, "w") as f:
             f.write(f"""import json, os, socket, urllib.request
 out = {{}}
-req = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", data=b'{{"model":"m"}}',
+body = json.dumps({{"model": os.environ["SKILLSPECTOR_MODEL"], "messages": [{{"role": "user", "content": "x"}}]}}).encode()
+req = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", data=body,
                              headers={{"x-api-key": os.environ["ANTHROPIC_API_KEY"], "content-type": "application/json"}})
 out["proxy"] = urllib.request.urlopen(req, timeout=10).read().decode()
 try:
@@ -440,7 +481,8 @@ json.dump(rep, open("/work/report.json", "w"))
         try:
             with mock.patch.object(ss.llm_proxy.LlmProxy, "_https", lambda self, h: FakeUpstream(h)), \
                     mock.patch.object(ss, "summarize", side_effect=spy):
-                s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
+                s = ss.scan(self.skill, self.scanner, llm_provider="anthropic",
+                            environ={"ANTHROPIC_API_KEY": KEY, "HDK_LLM_MODEL": MODEL})
         finally:
             host.close()
         self.assertEqual(captured.get("proxy"), '{"ok":true}')

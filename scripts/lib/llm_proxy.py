@@ -7,6 +7,8 @@ The scanner runs in a jail with no network at all. Its only way out is a UNIX so
 - accepts exactly one kind of request: POST to the provider's chat endpoint
   (anthropic: /v1/messages, openrouter: /api/v1/chat/completions), with a JSON body,
   Content-Length, no chunked encoding, bounded header and body sizes;
+- vets the body: only the fields SkillSpector uses, the pinned model only, no tools,
+  server tools, MCP servers, streaming or routing/plugins; max_tokens is lowered to a cap;
 - sends it only to the fixed provider host over HTTPS, with a fixed set of headers and
   the real API key added here: the key never enters the jail (the scanner gets a dummy);
 - caps the number of requests and response sizes per scan.
@@ -31,6 +33,15 @@ PROVIDERS = {
     "openrouter": {"host": "openrouter.ai", "path": "/api/v1/chat/completions",
                    "auth": lambda key: {"authorization": f"Bearer {key}"}, "pass": {}},
 }
+# Fields SkillSpector v2.13.7 sends (observed), per provider. Anything else is refused.
+ALLOWED_FIELDS = {
+    "anthropic": {"model", "messages", "max_tokens", "output_config", "system", "temperature", "top_p", "top_k",
+                  "stop_sequences"},
+    "openrouter": {"model", "messages", "max_tokens", "response_format", "temperature", "top_p", "stop", "seed"},
+}
+MAX_TOKENS_CAP = 8192
+MAX_CONCURRENT = 8
+CONNECTION_DEADLINE = 300
 MAX_HEADER_BYTES = 16 * 1024
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -38,11 +49,16 @@ UPSTREAM_TIMEOUT = 180
 
 
 class LlmProxy:
-    def __init__(self, provider: str, key: str, unix_path: str, max_requests: int = 300,
+    def __init__(self, provider: str, key: str, unix_path: str, model: str, max_requests: int = 120,
                  connect=None) -> None:
         if provider not in PROVIDERS:
             raise ValueError("unknown provider")
+        if not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", model or ""):
+            raise ValueError("a pinned model name is required")
+        self.provider = provider
+        self.model = model
         self.spec = PROVIDERS[provider]
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
         self.key = key
         self.max_requests = max_requests
         self.count = 0
@@ -87,8 +103,42 @@ class LlmProxy:
             try:
                 conn, _ = self.sock.accept()
             except OSError:
-                return
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+                if self._stop.is_set():
+                    return
+                self._stop.wait(0.05)  # e.g. EMFILE: keep serving
+                continue
+            if not self._slots.acquire(blocking=False):
+                self._refuse(conn, 503, "too many concurrent requests")
+                conn.close()
+                continue
+            threading.Thread(target=self._guarded, args=(conn,), daemon=True).start()
+
+    def _guarded(self, conn) -> None:
+        try:
+            self._handle(conn)
+        finally:
+            self._slots.release()
+
+    def vet(self, body: dict) -> bytes | None:
+        """The body to forward (re-serialized, max_tokens capped), or None to refuse."""
+        if set(body) - ALLOWED_FIELDS[self.provider] or body.get("model") != self.model:
+            return None
+        if not isinstance(body.get("messages"), list) or not body["messages"]:
+            return None
+        mt = body.get("max_tokens")
+        if mt is not None and not (isinstance(mt, int) and not isinstance(mt, bool) and mt > 0):
+            return None
+        body = dict(body, max_tokens=min(mt or MAX_TOKENS_CAP, MAX_TOKENS_CAP))
+        oc = body.get("output_config")
+        if oc is not None:
+            fmt = oc.get("format") if isinstance(oc, dict) else None
+            if set(oc) - {"format", "effort"} or not (isinstance(fmt, dict) and fmt.get("type") == "json_schema"
+                                                     and set(fmt) <= {"type", "schema"}):
+                return None
+        rf = body.get("response_format")
+        if rf is not None and not (isinstance(rf, dict) and rf.get("type") in ("json_schema", "json_object")):
+            return None
+        return json.dumps(body, separators=(",", ":")).encode()
 
     @staticmethod
     def _reply(conn, status: int, body: bytes = b"", ctype: str = "application/json") -> None:
@@ -106,8 +156,10 @@ class LlmProxy:
         self._reply(conn, status, json.dumps({"error": {"type": "hdk_proxy", "message": why}}).encode())
 
     def _handle(self, conn) -> None:
+        import time
+        deadline = time.monotonic() + CONNECTION_DEADLINE
         try:
-            conn.settimeout(60)
+            conn.settimeout(30)
             buf = b""
             while b"\r\n\r\n" not in buf:
                 chunk = conn.recv(4096)
@@ -137,18 +189,29 @@ class LlmProxy:
                 return self._refuse(conn, 411, "content-length required")
             if not 0 < length <= MAX_BODY_BYTES:
                 return self._refuse(conn, 413, "body too large")
+            with self._lock:
+                exhausted = self.count >= self.max_requests
+            if exhausted:  # check before reading the body
+                return self._refuse(conn, 429, "request budget for this scan used up")
             body = rest
             while len(body) < length:
+                if time.monotonic() > deadline:
+                    return self._refuse(conn, 408, "request too slow")
                 chunk = conn.recv(min(65536, length - len(body)))
                 if not chunk:
                     return
                 body += chunk
             body = body[:length]
             try:
-                if not isinstance(json.loads(body), dict):
+                parsed = json.loads(body)
+                if not isinstance(parsed, dict):
                     raise ValueError
             except ValueError:
                 return self._refuse(conn, 400, "JSON object body required")
+            body = self.vet(parsed)
+            if body is None:
+                return self._refuse(conn, 403, "request body not allowed (model, fields or tools)")
+            length = len(body)
             with self._lock:
                 if self.count >= self.max_requests:
                     over = True
