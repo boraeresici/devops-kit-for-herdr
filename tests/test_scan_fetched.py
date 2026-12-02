@@ -53,6 +53,25 @@ class TestScanFetched(unittest.TestCase):
             sf.skills(self.out)
 
 
+class TestDeclaredProdWrite(unittest.TestCase):
+    def test_only_explicit_false_counts(self):
+        d = tempfile.mkdtemp(prefix="hdk-pw-")
+        try:
+            p = os.path.join(d, "sources.yaml")
+            for body, want in (("sources: [{id: demo, prod_write: false}]", "false"),
+                               ("sources: [{id: demo, prod_write: true}]", "true"),
+                               ("sources: [{id: demo}]", "true"),
+                               ("sources: [{id: other, prod_write: false}]", "true"),
+                               ("sources: [{id: demo, prod_write: 'false'}]", "true"),
+                               ("not: [valid", "true")):
+                with open(p, "w") as f:
+                    f.write(body + "\n")
+                self.assertEqual(sf.declared_prod_write(p, "demo"), want, body)
+            self.assertEqual(sf.declared_prod_write(os.path.join(d, "missing.yaml"), "demo"), "true")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 class TestPackUnpack(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="hdk-pu-")

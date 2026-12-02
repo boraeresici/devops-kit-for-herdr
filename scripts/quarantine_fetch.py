@@ -358,6 +358,20 @@ def _read_blobs(gitdir: str, env: dict, wanted: dict[str, int]) -> dict[str, byt
     return blobs
 
 
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]|\r(?!\n)")
+
+
+def _hidden_control(data: bytes) -> bool:
+    """True for a UTF-8 text file holding control characters other than tab and line ends (RT1-04):
+    ESC sequences, backspaces and lone CRs can hide text from a person reading the file in a
+    terminal. Non-UTF-8 files are binary; the scanners mark those incomplete."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return bool(_CONTROL.search(text))
+
+
 def _show(rel: str) -> str:
     """Upstream file name made safe to print."""
     return re.sub(r"[^A-Za-z0-9._/-]", "?", rel)[:120]
@@ -476,6 +490,9 @@ def fetch(src: dict, out_root: str, *, _allow_file_remote: bool = False) -> dict
         blobs = _read_blobs(gitdir, env, {sha: size for _, sha, size, _ in all_files})
         if any(b.startswith(LFS_POINTER) for b in blobs.values()):
             raise FetchError("Git LFS pointer in upstream path (LFS content is not fetched)")
+        for _, sha, _, rel in all_files:
+            if _hidden_control(blobs[sha]):
+                raise FetchError(f"{_show(rel)}: control characters in a text file (RT1-04)")
 
         id_dir = os.path.join(out_root, src["id"])
         try:

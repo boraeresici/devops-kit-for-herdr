@@ -24,6 +24,7 @@ SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "?")
 HASH = re.compile(r"sha256-tree-v1:[0-9a-f]{64}")
 SHA = re.compile(r"[0-9a-f]{40}")
 SOURCE = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
+PATH = re.compile(r"(?!\.)[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,99}(/(?!\.)[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,99}){0,9}")
 
 
 def _int(v, hi=10**6):
@@ -61,6 +62,9 @@ def summarize(doc) -> dict:
         and SOURCE.fullmatch(doc["source_id"]) else None,
         "upstream_commit": up.get("commit") if isinstance(up.get("commit"), str) and SHA.fullmatch(up["commit"])
         else None,
+        # The upstream path is public in sources.yaml; it tells several skills of one source apart (RT1-09).
+        "paths": sorted(p for p in up["paths"] if isinstance(p, str) and PATH.fullmatch(p))[:20]
+        if isinstance(up.get("paths"), list) else [],
         "content_hash": doc.get("content_hash") if isinstance(doc.get("content_hash"), str)
         and HASH.fullmatch(doc["content_hash"]) else None,
         "stages": per_stage,
@@ -74,7 +78,7 @@ def markdown(s: dict) -> str:
     rows = "\n".join(f"| {n} | {e['status']} | {e.get('score', '–')} | "
                      f"{', '.join(f'{k} {v}' for k, v in e['findings'].items()) or '0'} |"
                      for n, e in s["stages"].items())
-    return (f"### Skill scan: `{s['source_id']}` → **{s['outcome']}**\n\n"
+    return (f"### Skill scan: `{s['source_id']}` / `{', '.join(s['paths']) or '?'}` → **{s['outcome']}**\n\n"
             f"Reasons: {', '.join(s['reasons']) or 'none'} · approval allowed: {s['approval_allowed']} · "
             f"unwaived blocking: {s['unwaived_blocking']}\n\n"
             "| Stage | Status | Score | Findings by severity |\n|---|---|---|---|\n" + rows + "\n\n"

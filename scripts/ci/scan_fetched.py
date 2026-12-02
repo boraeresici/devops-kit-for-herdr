@@ -111,6 +111,19 @@ def skills(out: str) -> list[tuple[int, str, str]]:
     return result
 
 
+def declared_prod_write(sources: str, source_id: str) -> str:
+    """"false" only if sources.yaml says prod_write: false for this source; anything else
+    (missing field, missing file, unreadable) counts as production write (RT1-02)."""
+    try:
+        import yaml
+        with open(sources, encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        entry = [s for s in doc["sources"] if s.get("id") == source_id]
+        return "false" if len(entry) == 1 and entry[0].get("prod_write") is False else "true"
+    except Exception:
+        return "true"
+
+
 def run(argv: list[str]) -> None:
     r = subprocess.run([sys.executable, *argv], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
     if r.returncode != 0:
@@ -126,6 +139,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("mode", choices=("pack", "unpack", "scan", "decide"))
     ap.add_argument("tarball", nargs="?")
     ap.add_argument("--source-id")
+    ap.add_argument("--sources", default=os.path.join(SCRIPTS, "..", "sources.yaml"))
     a = ap.parse_args(argv)
     try:
         if a.mode in ("pack", "unpack"):
@@ -144,6 +158,7 @@ def main(argv: list[str]) -> int:
                     raise Fail("--source-id required")
                 run([os.path.join(SCRIPTS, "decide.py"), scan_out, os.path.join(a.out, "fetch.json"),
                      "--source-id", a.source_id, "--path", path, "--skill-dir", skill,
+                     "--prod-write", declared_prod_write(a.sources, a.source_id),
                      "--out", os.path.join(a.out, f"decision-{i}.json")])
         print(f"scan-fetched: {a.mode} done for {len(items)} skill(s)")
     except Fail as e:

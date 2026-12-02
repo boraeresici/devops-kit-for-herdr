@@ -290,6 +290,10 @@ def decide(scan, report, *, source_id: str, policy: dict, now: datetime, waivers
         reasons.add("prod_write")
     elif tools == "unknown":
         reasons.add("capability_unknown")
+    # RT1-03: static scanners miss paraphrased, split or data-borne payloads; only plain text
+    # without links, scripts or other files may reach review_light.
+    if caps.get("content") != "text_only":
+        reasons.add("rich_content")
 
     outcome = "reject" if reasons & REJECT else "review_detailed" if reasons else "review_light"
     findings.sort(key=lambda f: (f["stage"], f["file"] or "", f["line"] or 0, f["rule_id"], f["severity"]))
@@ -319,43 +323,125 @@ def decide(scan, report, *, source_id: str, policy: dict, now: datetime, waivers
     }
 
 
+# Capability check (RT1-02). Allow-list, not deny-list: only these count as read-only.
+READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS"}
+READ_ONLY_BASH = {
+    "kubectl get", "kubectl describe", "kubectl logs", "kubectl top", "kubectl version", "kubectl api-resources",
+    "kubectl events", "git status", "git log", "git diff", "git show", "docker ps", "docker logs",
+    "docker inspect", "docker images", "docker stats", "systemctl status", "journalctl", "df", "du", "uptime",
+    "free", "ps", "ls", "wc", "terraform plan", "terraform validate", "helm list", "helm status",
+}
+FRONT_MATTER_KEYS = {"name", "description", "allowed-tools", "license", "version", "metadata", "compatibility"}
+TEXT_EXT = {".md", ".txt"}
+MAX_TEXT_ONLY_FILES = 20
+URL = re.compile(rb"(?i)\b(?:https?|ftp|wss?)://")
+
+
+def _yaml_mapping(text: str):
+    """Front matter as a plain mapping, or None if it is anything else (duplicate or merge keys,
+    tags, anchors, non-scalar values where scalars belong): None means "broad"."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+
+    class Strict(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node, deep=False):
+        out = {}
+        for k_node, v_node in node.value:
+            if k_node.tag == "tag:yaml.org,2002:merge":
+                raise yaml.YAMLError("merge key")
+            k = loader.construct_object(k_node, deep=deep)
+            if not isinstance(k, str) or k in out:
+                raise yaml.YAMLError("bad or duplicate key")
+            out[k] = loader.construct_object(v_node, deep=deep)
+        return out
+    Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    try:
+        # Anchors, aliases and explicit tags: refuse rather than reason about them.
+        for ev in yaml.parse(text, Loader=Strict):
+            if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None):
+                return None
+            tag, implicit = getattr(ev, "tag", None), getattr(ev, "implicit", None)
+            if tag is not None and not (implicit is True or (isinstance(implicit, tuple) and any(implicit))):
+                return None
+        doc = yaml.load(text, Loader=Strict)
+    except Exception:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _tools_restricted(value) -> bool:
+    """True only if every granted tool is on the read-only allow-list."""
+    if isinstance(value, str):
+        items = [t.strip() for t in re.split(r",(?![^()]*\))", value)]
+    elif isinstance(value, list) and all(isinstance(t, str) for t in value):
+        items = [t.strip() for t in value]
+    else:
+        return False
+    if not items or any(not t for t in items):
+        return False
+    for t in items:
+        if t in READ_ONLY_TOOLS:
+            continue
+        m = re.fullmatch(r"Bash\(([a-z0-9 -]+?)(?::\*)?\)", t)
+        if not (m and " ".join(m.group(1).split()) in READ_ONLY_BASH):
+            return False  # Bash, Bash(*), paths, globs, wrappers, Write, Edit, WebFetch, Task, mcp__...
+    return True
+
+
 def inspect_skill(skill_dir: str) -> dict:
-    """Capability hints from the skill folder: its content hash and whether the SKILL.md front
-    matter restricts tools. A heuristic that can only raise the review level; anything it does
-    not understand counts as "broad". Nothing from the skill is copied."""
+    """Capability hints from the skill folder. Fail closed: anything not positively understood
+    is "broad". Also reports whether the skill is plain text without links ("content":
+    "text_only"), the only kind that may reach review_light (RT1-03). Nothing is copied."""
     try:
         skill_hash = ch.tree_hash(skill_dir)
         with open(os.path.join(skill_dir, "SKILL.md"), "rb") as f:
             raw = f.read(1024 * 1024 + 1)
     except (ch.ContentHashError, OSError):
         raise DecideError("skill folder cannot be read") from None
-    text = raw.decode("utf-8", errors="replace")
-    has_scripts = False
+    has_scripts, rich, files = False, False, 0
     for dirpath, _, names in os.walk(skill_dir):
         for n in names:
+            files += 1
             full = os.path.join(dirpath, n)
             parts = os.path.relpath(full, skill_dir).lower().split(os.sep)
-            if (set(parts[:-1]) & {"scripts", "bin"} or os.path.splitext(n)[1].lower() in SCRIPT_EXT
+            ext = os.path.splitext(n)[1].lower()
+            if (set(parts[:-1]) & {"scripts", "bin"} or ext in SCRIPT_EXT
                     or os.stat(full, follow_symlinks=False).st_mode & 0o111):
                 has_scripts = True
-    lines = text.lstrip("﻿").splitlines()
+            if ext not in TEXT_EXT or n.startswith("."):
+                rich = True
+            else:
+                with open(full, "rb") as f:
+                    if URL.search(f.read(2 * 1024 * 1024)):
+                        rich = True
+    content = "rich" if rich or has_scripts or files > MAX_TEXT_ONLY_FILES else "text_only"
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.lstrip("\ufeff").splitlines()
     end = next((i for i, ln in enumerate(lines[1:], 1) if ln.rstrip() == "---"), None)
+    broad = {"skill_hash": skill_hash, "allowed_tools": "broad", "content": content}
     if len(raw) > 1024 * 1024 or "\ufffd" in text or not lines or lines[0].rstrip() != "---" or end is None:
-        return {"skill_hash": skill_hash, "allowed_tools": "broad"}
-    key = re.compile(r"""["']?allowed[-_]tools["']?\s*:(.*)""", re.I)
-    at = [i for i in range(1, end) if key.match(lines[i])]
-    if not at:
-        return {"skill_hash": skill_hash, "allowed_tools": "broad" if has_scripts else "restricted"}
-    value = key.match(lines[at[0]]).group(1)
-    for ln in lines[at[0] + 1:end]:
-        if ln[:1] not in (" ", "\t", "-"):
-            break
-        value += "\n" + ln
-    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?|\*", value)
-    broad = len(at) > 1 or not tokens or any(
-        t == "*" or re.fullmatch(r"bash(\(\s*(" + _ANY_CODE + r")\b.*|\(\s*[*:\s]*\))?", t, re.I | re.S)
-        for t in tokens)
-    return {"skill_hash": skill_hash, "allowed_tools": "broad" if broad else "restricted"}
+        return broad
+    fm = "\n".join(lines[1:end])
+    if len(fm) > 64 * 1024:
+        return broad
+    meta = _yaml_mapping(fm)
+    if meta is None or set(meta) - FRONT_MATTER_KEYS:
+        return broad  # unparseable, or keys such as hooks/agent/context that grant behaviour
+    if "metadata" in meta and not (isinstance(meta["metadata"], dict)
+                                   and all(isinstance(v, (str, int, float, bool)) for v in meta["metadata"].values())):
+        return broad
+    body = "\n".join(lines[end + 1:])
+    if has_scripts or re.search(r"!`", body):
+        return broad  # scripts, executables and inline !`command` lines run code whatever the tools say
+    if "allowed-tools" in meta:
+        tools = "restricted" if _tools_restricted(meta["allowed-tools"]) else "broad"
+    else:
+        tools = "restricted"  # no extra permissions are granted to a text-only skill
+    return {"skill_hash": skill_hash, "allowed_tools": tools, "content": content}
 
 
 def _no_dupes(pairs):
@@ -427,7 +513,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--path", help="upstream path of this skill in the fetch report")
     ap.add_argument("--skill-dir", help="quarantined skill folder (capability check); without it "
                                         "the capability is unknown and detailed review is forced")
-    ap.add_argument("--prod-write", action="store_true", help="the skill is declared to change production systems")
+    ap.add_argument("--prod-write", choices=("true", "false"),
+                    help="declared in sources.yaml; if not given the skill counts as writing to production")
     ap.add_argument("--waivers")
     ap.add_argument("--policy", default=os.path.join(HERE, "policy.json"))
     ap.add_argument("--now", help="evaluation time (RFC3339), for reproducible output")
@@ -438,7 +525,7 @@ def main(argv: list[str]) -> int:
         if now is None:
             raise DecideError("--now is not an RFC3339 time")
         caps = inspect_skill(a.skill_dir) if a.skill_dir else {}
-        caps["prod_write"] = a.prod_write
+        caps["prod_write"] = a.prod_write != "false"
         doc = decide(load_json(a.scan_result, "scan result"), load_json(a.fetch_report, "fetch report"),
                      source_id=a.source_id, policy=load_json(a.policy, "policy file"), now=now, path=a.path,
                      waivers=load_waivers(a.waivers) if a.waivers else None, capabilities=caps)

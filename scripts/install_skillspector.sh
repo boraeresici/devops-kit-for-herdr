@@ -17,6 +17,9 @@ dest="${HDK_TOOLS:-$HOME/.local/share/hdk}/skillspector"
 case "$commit" in *[!0-9a-f]*|"") echo "install-skillspector: bad commit in pins.json" >&2; exit 1;; esac
 [ "${#commit}" -eq 40 ] || { echo "install-skillspector: commit must be 40 hex" >&2; exit 1; }
 command -v uv >/dev/null || { echo "install-skillspector: uv not found (https://docs.astral.sh/uv/)" >&2; exit 1; }
+want_uv=$(get uv)
+have_uv=$(uv --version 2>/dev/null | awk '{print $2}')
+[ "$have_uv" = "$want_uv" ] || { echo "install-skillspector: uv $want_uv required (found ${have_uv:-none}); pip install uv==$want_uv" >&2; exit 1; }
 
 if [ -e "$dest" ]; then
   echo "install-skillspector: $dest exists; remove it to reinstall" >&2

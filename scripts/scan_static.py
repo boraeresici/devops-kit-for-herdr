@@ -307,6 +307,27 @@ def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
     }
 
 
+def interpreter_prefixes(python: str) -> str:
+    """Every prefix along the interpreter's symlink chain (newer uv adds a version alias link,
+    RT1-08), ":"-separated for scan_jail.sh; prefixes under /usr are already in the jail."""
+    prefixes, path, seen = [], os.path.abspath(python), set()
+    for _ in range(16):
+        if not os.path.islink(path) or path in seen:
+            break
+        seen.add(path)
+        target = os.readlink(path)
+        path = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        prefix = os.path.dirname(os.path.dirname(path))
+        if not prefix.startswith("/usr/") and prefix not in prefixes:
+            prefixes.append(prefix)
+    real = os.path.dirname(os.path.dirname(os.path.realpath(python)))
+    if not real.startswith("/usr/") and real not in prefixes:
+        prefixes.append(real)
+    if any(":" in p for p in prefixes):
+        raise ScanError("interpreter path contains ':'")
+    return ":".join(prefixes) or "-"
+
+
 def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], probe_python: str,
                timeout: int = SCAN_TIMEOUT, extra_env: dict | None = None,
                proxy: tuple[str, str] | None = None, stats: dict | None = None) -> tuple[int, bytes | None]:
@@ -390,8 +411,7 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
     venv_bin = os.path.dirname(os.path.abspath(binary))
     tool_dir = os.path.dirname(os.path.dirname(venv_bin))           # .../skillspector
     python = os.path.join(venv_bin, "python")
-    real_py = os.path.realpath(python)
-    py_prefix = os.path.dirname(os.path.dirname(real_py)) if not real_py.startswith("/usr/") else "-"
+    py_prefix = interpreter_prefixes(python)
     cmd = [binary, "scan", "/skill", "--format", "json", "--output", "/work/report.json"]
     if not llm_provider:
         cmd.insert(3, "--no-llm")

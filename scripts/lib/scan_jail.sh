@@ -39,7 +39,12 @@ for f in /etc/ld.so.cache /etc/localtime /etc/ssl /etc/alternatives; do
 done
 printf 'scan:x:0:0::/work:/bin/sh\n' > "$root/etc/passwd"
 ro "$tool" "$tool"
-case "$pyprefix" in -|/usr|/usr/*) ;; *) ro "$pyprefix" "$pyprefix";; esac
+# pyprefix: "-" or a ":"-separated list of interpreter prefixes (every hop of a symlink chain)
+old_ifs=$IFS; IFS=:
+for p in $pyprefix; do
+  case "$p" in -|/usr|/usr/*|"") ;; *) [ -d "$p" ] && ro "$p" "$p";; esac
+done
+IFS=$old_ifs
 ro "$skill" /skill
 mkdir -p "$root/.hdk"
 : > "$root/.hdk/jail_drop.py"

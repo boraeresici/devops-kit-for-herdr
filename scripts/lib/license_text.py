@@ -88,6 +88,12 @@ def _latin_only(s: str) -> bool:
     return True
 
 
+_LICENSE_WORDS = re.compile(
+    r"(?i)\b(?:use|used|usage|only|licen[cs]e[ds]?|licensing|commercial|permission|permitted|grant(?:ed|s)?|"
+    r"terms?|agreement|evaluation|production|redistribut\w*|restrict\w*|prohibit\w*|paid|fee|subscription|"
+    r"except|unless|non|trial|personal|internal|copyleft)\b")
+
+
 def _is_copyright_line(line: str) -> bool:
     s = re.sub(r"^[\s#*>-]+", "", line).strip()
     m = _CR_HEAD.match(s)
@@ -102,6 +108,13 @@ def _is_copyright_line(line: str) -> bool:
     # Strip e-mail and URL tokens, then: at most 8 words, every lower-case word must be a
     # connector or company word, and no second sentence (a "." is only allowed right after a
     # company abbreviation, and only names may follow it).
+    # RT1-06: text in <...> must be an e-mail address or a URL, and the owner may not use
+    # licence vocabulary (a rider dressed up as a company name).
+    for inner in re.findall(r"<([^>]*)>", owner):
+        if not re.fullmatch(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://[\w.-]+(?:/[\w./%~-]*)?", inner.strip()):
+            return False
+    if _LICENSE_WORDS.search(owner):
+        return False
     probe = re.sub(r"<[^>]*>|\S+@\S+|https?://\S+|\b[\w-]+(?:\.[\w-]+)+/?", " ", owner)
     probe = probe.replace("(", " ").replace(")", " ")
     words = re.findall(r"[A-Za-z][A-Za-z'.-]*", probe)

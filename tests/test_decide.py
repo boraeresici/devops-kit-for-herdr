@@ -25,7 +25,7 @@ H = "sha256-tree-v1:" + "a" * 64
 H2 = "sha256-tree-v1:" + "b" * 64
 NOW = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 POLICY = {"version": 1, "require_llm": False, "max_waiver_days": 90}
-RESTRICTED = {"allowed_tools": "restricted", "skill_hash": H}
+RESTRICTED = {"allowed_tools": "restricted", "skill_hash": H, "content": "text_only"}
 BAD_LICENSE = "G" + "PL-3.0-only"   # built by concatenation for the license gate
 
 
@@ -329,8 +329,11 @@ class TestSkillInspection(unittest.TestCase):
         cases = [
             ("no key, no scripts", fm % "", False, "restricted"),
             ("no key, scripts", fm % "", True, "broad"),
-            ("read only", fm % "allowed-tools: Read, Grep\n", True, "restricted"),
-            ("scoped shell", fm % "allowed-tools: Read, Bash(git status:*)\n", True, "restricted"),
+            ("read only, no scripts", fm % "allowed-tools: Read, Grep\n", False, "restricted"),
+            ("scoped shell, no scripts", fm % "allowed-tools: Read, Bash(git status:*)\n", False, "restricted"),
+            # RT1-02: a script runs code whatever allowed-tools says
+            ("read only + script", fm % "allowed-tools: Read, Grep\n", True, "broad"),
+            ("scoped shell + script", fm % "allowed-tools: Read, Bash(git status:*)\n", True, "broad"),
             ("bare Bash", fm % "allowed-tools: Read, Bash\n", False, "broad"),
             ("Bash(*)", fm % "allowed-tools: Bash(*)\n", False, "broad"),
             ("Bash(*:*) quoted", fm % 'allowed-tools: "Bash(*:*)"\n', False, "broad"),
@@ -390,14 +393,15 @@ class TestSkillInspection(unittest.TestCase):
                 doc = json.load(f)
             self.assertEqual((doc["outcome"], doc["flags"]["allowed_tools"]), ("review_detailed", "restricted"))
             self.assertEqual(len(doc["waivers"]["applied"]), 1)
-        # without --skill-dir the capability is unknown; --prod-write forces the hardware flag
+        # without --skill-dir the capability is unknown; an undeclared prod_write counts as true (RT1-02)
         clean = self.put("clean.json", scan(content_hash=h))
-        doc = json.loads(self.cli(clean, *base[1:])[1])
-        self.assertEqual((doc["outcome"], doc["reasons"]), ("review_detailed", ["capability_unknown"]))
-        doc = json.loads(self.cli(clean, *base[1:], "--skill-dir", skill)[1])
+        doc = json.loads(self.cli(clean, *base[1:], "--prod-write", "false")[1])
+        self.assertEqual((doc["outcome"], doc["reasons"]), ("review_detailed", ["capability_unknown", "rich_content"]))
+        doc = json.loads(self.cli(clean, *base[1:], "--skill-dir", skill, "--prod-write", "false")[1])
         self.assertEqual(doc["outcome"], "review_light")
-        doc = json.loads(self.cli(clean, *base[1:], "--skill-dir", skill, "--prod-write")[1])
-        self.assertEqual((doc["outcome"], doc["flags"]["requires_hardware_approval"]), ("review_detailed", True))
+        for flag in ([], ["--prod-write", "true"]):
+            doc = json.loads(self.cli(clean, *base[1:], "--skill-dir", skill, *flag)[1])
+            self.assertEqual((doc["outcome"], doc["flags"]["requires_hardware_approval"]), ("review_detailed", True))
         # the folder is not the one that was scanned
         other = self.skill("---\nname: other\ndescription: d\n---\n")
         self.assertIn("hash_mismatch", json.loads(self.cli(clean, *base[1:], "--skill-dir", other)[1])["reasons"])
@@ -430,7 +434,7 @@ class TestSkillInspection(unittest.TestCase):
 
     def test_shipped_policy(self):
         policy = d.load_json(os.path.join(HERE, "..", "scripts", "policy.json"), "policy file")
-        self.assertIs(policy["require_llm"], False)           # S2.5 turns this to true
+        self.assertIs(policy["require_llm"], True)            # RT1-09
         self.assertEqual(policy["max_waiver_days"], 90)
         self.assertEqual(run(policy=policy)["outcome"], "review_light")
 

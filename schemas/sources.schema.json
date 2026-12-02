@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/boraeresici/devops-kit-for-herdr/schemas/sources.schema.json",
-  "title": "hdk sources.yaml \u2014 upstream skill candidates",
+  "title": "hdk sources.yaml — upstream skill candidates",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -73,7 +73,7 @@
           "license_holder": {
             "type": "string",
             "maxLength": 200,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]*(?![\\s\\S])",
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f​-‏  ‪-‮⁦-⁩﻿]*(?![\\s\\S])",
             "description": "Actual copyright holder (provenance; aggregator repos may not own what they host)."
           },
           "status": {
@@ -87,12 +87,16 @@
           "reason": {
             "type": "string",
             "maxLength": 500,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]*(?![\\s\\S])"
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f​-‏  ‪-‮⁦-⁩﻿]*(?![\\s\\S])"
           },
           "notes": {
             "type": "string",
             "maxLength": 1000,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]*(?![\\s\\S])"
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f​-‏  ‪-‮⁦-⁩﻿]*(?![\\s\\S])"
+          },
+          "prod_write": {
+            "type": "boolean",
+            "description": "Declared by whoever adds the source: can these skills change production systems? If absent the policy assumes true (RT1-02)."
           }
         },
         "allOf": [

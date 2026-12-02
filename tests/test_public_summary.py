@@ -28,10 +28,18 @@ DOC = {
 
 
 class TestPublicSummary(unittest.TestCase):
+    def test_upstream_path_published(self):
+        # RT1-09: the path is public in sources.yaml and tells skills of one source apart.
+        s = ps.summarize(DOC)
+        self.assertEqual(s["paths"], ["skills/x"])
+        self.assertIn("`superpowers` / `skills/x`", ps.markdown(s))
+        bad = json.loads(json.dumps(DOC)); bad["upstream"]["paths"] = ["../etc", "a/`b`", "ok/p"]
+        self.assertEqual(ps.summarize(bad)["paths"], ["ok/p"])
+
     def test_no_finding_details_published(self):
         s = ps.summarize(DOC)
         text = json.dumps(s) + ps.markdown(s)
-        for secret in ("SC2", "LP3", "fetch-with-pipe", "setup.sh", "SKILL.md", "obra/superpowers", "skills/x",
+        for secret in ("SC2", "LP3", "fetch-with-pipe", "setup.sh", "SKILL.md", "obra/superpowers",
                        "bora", "Bad Reason"):
             self.assertNotIn(secret, text)
         self.assertEqual(s["stages"]["skillspector"]["findings"], {"HIGH": 1, "MEDIUM": 1})
