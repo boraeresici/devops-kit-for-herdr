@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "hdk: state spike (demo)",
+      "command": "tab.new",
+      "args": { "mod": "hdk-state", "props": { "dir": "~/Projects/herdr-devops/local/state", "state": "demo.json" } },
+      "words": "devops hdk state widget spike"
+    }
+  ]
+}
