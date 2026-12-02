@@ -5,21 +5,34 @@
 // A file that breaks any rule is rejected whole; nothing from it is shown.
 // Mirrors the schema by hand because mods have no JSON Schema validator.
 
-// Disallowed in any displayed text: C0/C1 controls, zero-width, bidi, line/para
-// separators, BOM, soft hyphen, Arabic letter mark, invisible operators,
-// deprecated format chars, Hangul filler, variation selectors, TAG block, lone surrogates.
-const RANGES = [
-  [0x00, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x61c, 0x61c], [0x115f, 0x1160], [0x180e, 0x180e],
-  [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x206f], [0x3164, 0x3164], [0xfe00, 0xfe0f],
-  [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xd800, 0xdfff], [0xe0000, 0xe007f], [0xe0100, 0xe01ef],
+// REJECT: exactly the characters schemas/state.schema.json forbids (C0/C1, zero-width,
+// bidi embedding/override/isolate, line/para separators, BOM) plus lone surrogates.
+// A file that passes the schema is never rejected here.
+const REJECT = [
+  [0x00, 0x1f], [0x7f, 0x9f], [0x200b, 0x200f], [0x2028, 0x202e], [0x2066, 0x2069],
+  [0xfeff, 0xfeff], [0xd800, 0xdfff],
 ];
+// STRIP: other invisible or formatting characters; harmless to keep the file, removed
+// before display so they cannot hide text (soft hyphen, ALM, invisible operators, TAG block...).
+// Variation selectors (U+FE0E/FE0F) are kept: emoji such as "⚠️" need them.
+const STRIP = [
+  [0xad, 0xad], [0x61c, 0x61c], [0x115f, 0x1160], [0x180e, 0x180e], [0x2060, 0x2065],
+  [0x206a, 0x206f], [0x3164, 0x3164], [0xfe00, 0xfe0d], [0xffa0, 0xffa0],
+  [0xe0000, 0xe007f], [0xe0100, 0xe01ef],
+];
+const inRanges = (c, ranges) => ranges.some(([lo, hi]) => c >= lo && c <= hi);
 function hasBadChar(v) {
-  for (const ch of v) {
-    const c = ch.codePointAt(0);
-    for (const [lo, hi] of RANGES) if (c >= lo && c <= hi) return true;
-  }
+  for (const ch of v) if (inRanges(ch.codePointAt(0), REJECT)) return true;
   return false;
 }
+/** Removes STRIP characters; use on every string before it is shown. */
+export function clean(v) {
+  let out = "";
+  for (const ch of v) if (!inRanges(ch.codePointAt(0), STRIP)) out += ch;
+  return out;
+}
+const FUTURE_SKEW_MS = 120000;
+
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
 const ID = /^[A-Za-z0-9_.:-]{1,100}$/;
 const SOURCE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
@@ -97,6 +110,8 @@ export function parseState(raw) {
     }
     if (!Array.isArray(s.items) || s.items.length > 200) fail("items");
     s.items.forEach(item);
+    const ids = new Set();
+    for (const it of s.items) { if (ids.has(it.id)) fail("items: duplicate id"); ids.add(it.id); }
     return { ok: true, state: s };
   } catch (e) {
     if (e instanceof Invalid) return { ok: false, error: e.message };
@@ -104,8 +119,11 @@ export function parseState(raw) {
   }
 }
 
-/** Seconds since generated_at, and whether that is past stale_after_seconds. */
+/** Seconds since generated_at, and whether it is stale. A timestamp more than two minutes
+ *  in the future counts as stale too: a wrong clock or a forged file must not look fresh. */
 export function age(state, now = Date.now()) {
-  const secs = Math.max(0, Math.round((now - Date.parse(state.generated_at)) / 1000));
-  return { secs, stale: secs > (state.stale_after_seconds ?? 300) };
+  const diff = now - Date.parse(state.generated_at);
+  const future = diff < -FUTURE_SKEW_MS;
+  const secs = Math.max(0, Math.round(diff / 1000));
+  return { secs, future, stale: future || secs > (state.stale_after_seconds ?? 300) };
 }

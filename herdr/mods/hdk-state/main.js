@@ -9,7 +9,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, home, readTextFile, watchFolder, theme } from "herdr";
-import { parseState, age } from "./validate.js";
+import { parseState, age, clean } from "./validate.js";
 
 const STATE_FILE = /^[a-z0-9][a-z0-9_-]{0,40}\.json$/;
 const POLL_MS = 15000;
@@ -19,7 +19,9 @@ function config() {
   let dir = typeof p.dir === "string" && p.dir ? p.dir : "~/.config/hdk/state";
   if (dir === "~" || dir.startsWith("~/")) dir = home() + dir.slice(1);
   const state = typeof p.state === "string" ? p.state : "";
-  const ok = dir.startsWith("/") && !dir.split("/").includes("..") && STATE_FILE.test(state);
+  // Only a folder named "state" inside the home folder, with no "." or ".." segments.
+  const segs = dir.replace(/\/+$/, "").split("/");
+  const ok = dir.startsWith(home() + "/") && segs.at(-1) === "state" && !segs.some((x) => x === "." || x === "..") && STATE_FILE.test(state);
   return { dir: dir.replace(/\/+$/, ""), state, ok, title: typeof p.title === "string" ? p.title.slice(0, 60) : null };
 }
 
@@ -83,17 +85,17 @@ export default class HdkState extends View {
     const s = r.state;
     const a = age(s);
     const status = a.stale ? "warn" : s.status;
-    const right = a.stale ? `bayat · ${a.secs}s` : `${a.secs}s önce`;
+    const right = a.future ? "saat ileri" : a.stale ? `bayat · ${a.secs}s` : `${a.secs}s önce`;
     const rows = s.items.map((it) =>
       h_flex().id(`row-${it.id}`).h(28).px(10).gap(8).items_center().border_b_1().border_color(t.border)
         .child(div().size(7).rounded(4).flex_none().bg(color(it.status)))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(it.title))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(clean(it.title)))
         .children(it.env ? [div().px(5).rounded(4).text_size(10.5).text_color(t.dim).bg(t.hover).child(it.env)] : [])
-        .children("value" in it ? [div().text_size(12).text_color(t.foreground).child(`${it.value}${it.unit ? " " + it.unit : ""}`)] : []),
+        .children("value" in it ? [div().text_size(12).text_color(t.foreground).child(clean(`${it.value}${it.unit ? " " + it.unit : ""}`))] : []),
     );
     return root
       .child(header(`${name} · ${s.source}`, status, right))
-      .children(s.message ? [note(s.message)] : [])
+      .children(s.message ? [note(clean(s.message))] : [])
       .child(v_flex().id("hdk-rows").flex_1().min_h(0).overflow_y_scrollbar().children(rows.length ? rows : [note("Kayıt yok")]));
   }
 }
