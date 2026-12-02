@@ -25,7 +25,7 @@ H = "sha256-tree-v1:" + "a" * 64
 H2 = "sha256-tree-v1:" + "b" * 64
 NOW = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 POLICY = {"version": 1, "require_llm": False, "max_waiver_days": 90}
-RESTRICTED = {"allowed_tools": "restricted", "skill_hash": H, "content": "text_only"}
+RESTRICTED = {"allowed_tools": "restricted", "skill_hash": H, "content": "text_only", "prod_write": False}
 BAD_LICENSE = "G" + "PL-3.0-only"   # built by concatenation for the license gate
 
 
@@ -164,9 +164,12 @@ class TestOutcomes(unittest.TestCase):
              "prod_write"),
             ("broad shell", None, None, {"caps": {"allowed_tools": "broad", "skill_hash": H}}, "review_detailed",
              "prod_write"),
-            ("capability unknown", None, None, {"caps": None}, "review_detailed", "capability_unknown"),
-            ("capability value unknown", None, None, {"caps": {"allowed_tools": "x"}}, "review_detailed",
+            ("capability unknown", None, None, {"caps": {"prod_write": False}}, "review_detailed",
              "capability_unknown"),
+            ("capability value unknown", None, None, {"caps": {"allowed_tools": "x", "prod_write": False}},
+             "review_detailed", "capability_unknown"),
+            ("prod_write missing counts as true", None, None, {"caps": {"allowed_tools": "restricted",
+             "skill_hash": H, "content": "text_only"}}, "review_detailed", "prod_write"),
         ]
         for name, s, r, kw, outcome, code in cases:
             with self.subTest(name):
@@ -330,7 +333,7 @@ class TestSkillInspection(unittest.TestCase):
             ("no key, no scripts", fm % "", False, "restricted"),
             ("no key, scripts", fm % "", True, "broad"),
             ("read only, no scripts", fm % "allowed-tools: Read, Grep\n", False, "restricted"),
-            ("scoped shell, no scripts", fm % "allowed-tools: Read, Bash(git status:*)\n", False, "restricted"),
+            ("scoped shell, no scripts", fm % "allowed-tools: Read, Bash(git status:*)\n", False, "broad"),
             # RT1-02: a script runs code whatever allowed-tools says
             ("read only + script", fm % "allowed-tools: Read, Grep\n", True, "broad"),
             ("scoped shell + script", fm % "allowed-tools: Read, Bash(git status:*)\n", True, "broad"),
@@ -339,7 +342,8 @@ class TestSkillInspection(unittest.TestCase):
             ("Bash(*:*) quoted", fm % 'allowed-tools: "Bash(*:*)"\n', False, "broad"),
             ("shell through sh", fm % "allowed-tools: Bash(sh -c:*)\n", False, "broad"),
             ("yaml list", fm % "allowed-tools:\n  - Read\n  - Bash\n", False, "broad"),
-            ("yaml list, scoped", fm % "allowed-tools:\n  - Read\n  - Bash(ls:*)\n", False, "restricted"),
+            ("yaml list, scoped", fm % "allowed-tools:\n  - Read\n  - Bash(ls:*)\n", False, "broad"),
+            ("yaml list, read only", fm % "allowed-tools:\n  - Read\n  - Grep\n", False, "restricted"),
             ("star", fm % "allowed-tools: '*'\n", False, "broad"),
             ("empty value", fm % "allowed-tools:\n", False, "broad"),
             ("duplicate key", fm % "allowed-tools: Read\nallowed-tools: Bash\n", False, "broad"),
@@ -460,6 +464,11 @@ class TestBroadToolPermissions(unittest.TestCase):
                   "Bash(docker:*)", "Bash(npx:*)", "Bash(env:*)", "Bash", "Bash(*)"):
             self.assertEqual(self.tools(v), "broad", v)
 
-    def test_read_only_commands_stay_restricted(self):
-        for v in ("Bash(kubectl get:*), Bash(kubectl describe:*)", "Read, Grep", "Bash(git status:*)"):
-            self.assertEqual(self.tools(v), "restricted", v)
+    def test_read_only_tools_stay_restricted(self):
+        self.assertEqual(self.tools("Read, Grep, Glob, LS"), "restricted")
+
+    def test_no_bash_grant_is_read_only(self):
+        # RT1 review: git show --output=, kubectl --kubeconfig exec plugins, terraform external data
+        for v in ("Bash(kubectl get:*)", "Bash(git show:*)", "Bash(git status:*)", "Bash(terraform plan:*)",
+                  "Bash(ls:*)", "Read, Bash(git log)"):
+            self.assertEqual(self.tools(v), "broad", v)

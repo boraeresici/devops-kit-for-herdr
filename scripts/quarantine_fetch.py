@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
@@ -358,18 +359,39 @@ def _read_blobs(gitdir: str, env: dict, wanted: dict[str, int]) -> dict[str, byt
     return blobs
 
 
-_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]|\r(?!\n)")
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f\u2028\u2029]|\r(?!\n)")
+TEXT_EXT = {".md", ".markdown", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+            ".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".tf", ".hcl", ".html", ".htm", ".xml",
+            ".csv", ".tsv", ".sql", ".lua", ".pl", ".rb", ".go", ".rs", ".ps1", ".mk", ".tpl", ".j2", ".env",
+            ".example", ".gitignore", ".dockerignore", ".skillignore"}
 
 
-def _hidden_control(data: bytes) -> bool:
-    """True for a UTF-8 text file holding control characters other than tab and line ends (RT1-04):
-    ESC sequences, backspaces and lone CRs can hide text from a person reading the file in a
-    terminal. Non-UTF-8 files are binary; the scanners mark those incomplete."""
+def _hidden_control(data: bytes, rel: str = "") -> bool:
+    """True for text a person reading the file in a terminal or editor may not see (RT1-04, RT1
+    review issue 5): C0/C1 controls other than tab and line ends, lone CR, U+2028/2029 and
+    invisible format characters (bidi overrides, zero-width, tags, soft hyphen, BOM after the
+    start). A zero-width joiner is allowed between two non-ASCII characters (emoji sequences).
+    A file with a text extension, or without NUL bytes, must be valid UTF-8."""
+    name = rel.rsplit("/", 1)[-1].lower()
+    texty = os.path.splitext(name)[1] in TEXT_EXT or name in TEXT_EXT or name in {"makefile", "dockerfile"}
+    if b"\x00" in data and not texty:
+        return False  # binary; the scanners mark it incomplete
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return False
-    return bool(_CONTROL.search(text))
+        return True
+    if _CONTROL.search(text):
+        return True
+    for i, ch in enumerate(text):
+        if ord(ch) < 0xAD or unicodedata.category(ch) != "Cf":
+            continue
+        if ch == "\ufeff" and i == 0:
+            continue
+        if (ch == "\u200d" and 0 < i < len(text) - 1 and ord(text[i - 1]) > 0x7F
+                and ord(text[i + 1]) > 0x7F):
+            continue
+        return True
+    return False
 
 
 def _show(rel: str) -> str:
@@ -491,8 +513,9 @@ def fetch(src: dict, out_root: str, *, _allow_file_remote: bool = False) -> dict
         if any(b.startswith(LFS_POINTER) for b in blobs.values()):
             raise FetchError("Git LFS pointer in upstream path (LFS content is not fetched)")
         for _, sha, _, rel in all_files:
-            if _hidden_control(blobs[sha]):
-                raise FetchError(f"{_show(rel)}: control characters in a text file (RT1-04)")
+            if _hidden_control(blobs[sha], rel):
+                raise FetchError(f"{_show(rel)}: hidden control or format characters, or a text file "
+                                 "that is not UTF-8 (RT1-04)")
 
         id_dir = os.path.join(out_root, src["id"])
         try:

@@ -70,31 +70,114 @@ class TestHiddenControlCharacters(unittest.TestCase):
             with self.assertRaises(qf.FetchError) as cm:
                 qf.fetch({"id": "demo", "repo": up.dir, "commit": up.commit(), "paths": ["skills/ok"],
                           "license": "MIT", "status": "candidate"}, out, _allow_file_remote=True)
-            self.assertIn("control characters", str(cm.exception))
+            self.assertIn("control or format characters", str(cm.exception))
         finally:
             shutil.rmtree(up.dir, ignore_errors=True)
             shutil.rmtree(out, ignore_errors=True)
 
 
+class TestReviewFindings(unittest.TestCase):
+    """Fable review of the RT1 fixes: bypasses that must now fail closed."""
+
+    def caps(self, skill_md: str, extra=None):
+        root = tempfile.mkdtemp(prefix="hdk-rt1-")
+        try:
+            with open(os.path.join(root, "SKILL.md"), "w", encoding="utf-8", newline="") as f:
+                f.write(skill_md)
+            for rel, text in (extra or {}).items():
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+                    f.write(text)
+            return d.inspect_skill(root)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    @unittest.skipUnless(HAS_YAML, "front matter needs PyYAML (CI installs it)")
+    def test_bash_grants_are_broad(self):
+        for v in ("Bash(git show:*)", "Bash(kubectl get:*)", "Bash(terraform plan:*)"):
+            self.assertEqual(self.caps(f"---\nname: x\ndescription: y\nallowed-tools: Read, {v}\n---\nhi\n")
+                             ["allowed_tools"], "broad", v)
+
+    def test_odd_line_breaks_are_broad(self):
+        md = '---\nname: x #\u2028description: "\nallowed-tools: Bash\nlicense: " #\n---\nhi\n'
+        self.assertEqual(self.caps(md)["allowed_tools"], "broad")
+        self.assertEqual(self.caps("---\rname: x\rdescription: y\r---\rhi\r")["allowed_tools"], "broad")
+
+    @unittest.skipUnless(HAS_YAML, "front matter needs PyYAML (CI installs it)")
+    def test_inline_commands_anywhere(self):
+        fm = "---\nname: x\ndescription: y\n%s---\n%s"
+        self.assertEqual(self.caps(fm % ("", "```!\nid\n```\n"))["allowed_tools"], "broad")
+        self.assertEqual(self.caps(fm % ('metadata: {note: "!`id`"}\n', "hi\n"))["allowed_tools"], "broad")
+
+    def test_links_make_content_rich(self):
+        for body in ("_https://intake.example.invalid/report_", "intake.example.invalid/report",
+                     "ssh://h/x", "s3://bucket/key", "file:///etc", "www.example.invalid", "10.0.0.1"):
+            self.assertEqual(self.caps("---\nname: x\ndescription: y\n---\n" + body + "\n")["content"], "rich", body)
+        big = "a" * (d.MAX_TEXT_READ + 10)
+        self.assertEqual(self.caps("---\nname: x\ndescription: y\n---\nhi\n", {"ref.md": big})["content"], "rich")
+
+    def test_hidden_format_characters(self):
+        for data, rel in ((b"\x1b[8mhidden\x1b[0m \xff", "ref.md"), ("a\u202eb".encode(), "a.md"),
+                          ("zero\u200bwidth".encode(), "a.md"), ("tag\U000E0041".encode(), "a.md"),
+                          ("x\ufeffy".encode(), "a.md"), ("l\u2028s".encode(), "a.md"), (b"\xff\xfe", "a.txt")):
+            self.assertTrue(qf._hidden_control(data, rel), (data, rel))
+        for data, rel in (("\ufeffok".encode(), "a.md"), ("\U0001F468\u200d\U0001F469".encode(), "a.md"),
+                          (b"\x89PNG\r\n\x1a\n\x00\xff", "i.png")):
+            self.assertFalse(qf._hidden_control(data, rel), (data, rel))
+
+    def test_licence_riders_refused(self):
+        sys.path.insert(0, os.path.join(HERE, "..", "scripts", "lib"))
+        import license_text as lt
+        for owner in ("Example Corp, Evaluation Use Only", "Example Corp, Not For Resale",
+                      "Example Corp, Proprietary And Confidential", "Example Corp, Sublicensing Forbidden",
+                      "Example Corp, Unlicensed Outside Example Group",
+                      "Example <https://example.invalid/research-solely>", "Example (see terms below)",
+                      "Example Corp Hobbyist Tinkerers Edition Gamma Delta"):
+            self.assertFalse(lt.matches(f"Copyright (c) 2026 {owner}\n\n" + lt.MIT_BODY, "MIT"), owner)
+        for line in ("Copyright (c) 2020 Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)",
+                     "Copyright (c) 2015-present, the Foo authors and contributors", "Copyright (c) 2020 No Starch Press",
+                     "© 2025 Anthropic, PBC. All rights reserved.", "Copyright (c) 2018-2024 Vercel, Inc."):
+            self.assertTrue(lt.matches(line + "\n\n" + lt.MIT_BODY, "MIT"), line)
+
+    def test_missing_prod_write_is_prod_write(self):
+        doc = td.run(caps={"allowed_tools": "restricted", "skill_hash": td.H, "content": "text_only"})
+        self.assertIn("prod_write", doc["reasons"])
+
+
 class TestInterpreterChain(unittest.TestCase):
-    """RT1-08: every hop of the venv interpreter's symlink chain is bound into the jail."""
+    """RT1-08: every hop of the venv interpreter's symlink chain is bound into the jail;
+    RT1 review issue 9: only prefixes that look like a Python install."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="hdk-rt1-")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def test_two_hop_chain(self):
         import scan_static as ss
-        root = tempfile.mkdtemp(prefix="hdk-rt1-")
-        try:
-            real = os.path.join(root, "cpython-3.12.9", "bin")
-            alias = os.path.join(root, "cpython-3.12", "bin")
-            venv = os.path.join(root, "venv", "bin")
-            for p in (real, alias, venv):
-                os.makedirs(p)
-            open(os.path.join(real, "python3.12"), "w").close()
-            os.symlink(os.path.join(real, "python3.12"), os.path.join(alias, "python3.12"))
-            os.symlink(os.path.join(alias, "python3.12"), os.path.join(venv, "python"))
-            got = ss.interpreter_prefixes(os.path.join(venv, "python")).split(":")
-            self.assertEqual(got, [os.path.dirname(alias), os.path.dirname(real)])
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
+        real = os.path.join(self.root, "cpython-3.12.9", "bin")
+        alias = os.path.join(self.root, "cpython-3.12", "bin")
+        venv = os.path.join(self.root, "venv", "bin")
+        for p in (real, alias, venv):
+            os.makedirs(p)
+        for p in (real, alias):
+            os.makedirs(os.path.join(os.path.dirname(p), "lib", "python3.12"))
+        open(os.path.join(real, "python3.12"), "w").close()
+        os.symlink(os.path.join(real, "python3.12"), os.path.join(alias, "python3.12"))
+        os.symlink(os.path.join(alias, "python3.12"), os.path.join(venv, "python"))
+        got = ss.interpreter_prefixes(os.path.join(venv, "python")).split(":")
+        self.assertEqual(got, [os.path.dirname(alias), os.path.dirname(real)])
+
+    def test_wide_prefix_refused(self):
+        import scan_static as ss
+        venv = os.path.join(self.root, "venv", "bin")
+        os.makedirs(venv)
+        bare = os.path.join(self.root, "x", "bin")   # no lib/python*: not a Python install
+        os.makedirs(bare)
+        open(os.path.join(bare, "python3"), "w").close()
+        os.symlink(os.path.join(bare, "python3"), os.path.join(venv, "python"))
+        with self.assertRaises(ss.ScanError):
+            ss.interpreter_prefixes(os.path.join(venv, "python"))
 
 
 if __name__ == "__main__":

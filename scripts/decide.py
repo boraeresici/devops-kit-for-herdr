@@ -285,7 +285,7 @@ def decide(scan, report, *, source_id: str, policy: dict, now: datetime, waivers
 
     # --- capability (decision D1): production write always needs detailed review + hardware approval ---
     tools = caps.get("allowed_tools") if caps.get("allowed_tools") in ("restricted", "broad") else "unknown"
-    prod_write = caps.get("prod_write", False) is not False or tools == "broad"
+    prod_write = caps.get("prod_write") is not False or tools == "broad"  # missing: assume prod write
     if prod_write:
         reasons.add("prod_write")
     elif tools == "unknown":
@@ -325,16 +325,17 @@ def decide(scan, report, *, source_id: str, policy: dict, now: datetime, waivers
 
 # Capability check (RT1-02). Allow-list, not deny-list: only these count as read-only.
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS"}
-READ_ONLY_BASH = {
-    "kubectl get", "kubectl describe", "kubectl logs", "kubectl top", "kubectl version", "kubectl api-resources",
-    "kubectl events", "git status", "git log", "git diff", "git show", "docker ps", "docker logs",
-    "docker inspect", "docker images", "docker stats", "systemctl status", "journalctl", "df", "du", "uptime",
-    "free", "ps", "ls", "wc", "terraform plan", "terraform validate", "helm list", "helm status",
-}
+# No Bash grant counts as read-only (RT1 review): "git show --output=", "kubectl get --kubeconfig"
+# with an exec plugin, "terraform plan" external data sources all write files or run code.
 FRONT_MATTER_KEYS = {"name", "description", "allowed-tools", "license", "version", "metadata", "compatibility"}
 TEXT_EXT = {".md", ".txt"}
 MAX_TEXT_ONLY_FILES = 20
-URL = re.compile(rb"(?i)\b(?:https?|ftp|wss?)://")
+# Any scheme, "www.", a bare host with a path, or an IP literal makes content "rich" (RT1 review).
+URL = re.compile(rb"(?i)[a-z][a-z0-9+.-]*://|www\.|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/|"
+                 rb"\b\d{1,3}(?:\.\d{1,3}){3}\b|\[[0-9a-f:]+\]")
+MAX_TEXT_READ = 2 * 1024 * 1024
+# Line breaks other parsers honour but PyYAML 1.1 or str.split("\n") may not (RT1 review, issue 2).
+ODD_BREAKS = re.compile("[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
 
 def _yaml_mapping(text: str):
@@ -386,9 +387,7 @@ def _tools_restricted(value) -> bool:
     for t in items:
         if t in READ_ONLY_TOOLS:
             continue
-        m = re.fullmatch(r"Bash\(([a-z0-9 -]+?)(?::\*)?\)", t)
-        if not (m and " ".join(m.group(1).split()) in READ_ONLY_BASH):
-            return False  # Bash, Bash(*), paths, globs, wrappers, Write, Edit, WebFetch, Task, mcp__...
+        return False  # any Bash(...), Write, Edit, WebFetch, Task, mcp__..., paths, globs
     return True
 
 
@@ -416,11 +415,14 @@ def inspect_skill(skill_dir: str) -> dict:
                 rich = True
             else:
                 with open(full, "rb") as f:
-                    if URL.search(f.read(2 * 1024 * 1024)):
-                        rich = True
+                    data = f.read(MAX_TEXT_READ + 1)
+                if len(data) > MAX_TEXT_READ or URL.search(data):
+                    rich = True
     content = "rich" if rich or has_scripts or files > MAX_TEXT_ONLY_FILES else "text_only"
     text = raw.decode("utf-8", errors="replace")
-    lines = text.lstrip("\ufeff").splitlines()
+    if ODD_BREAKS.search(text.replace("\r\n", "\n")):
+        return {"skill_hash": skill_hash, "allowed_tools": "broad", "content": content}
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").split("\n")
     end = next((i for i, ln in enumerate(lines[1:], 1) if ln.rstrip() == "---"), None)
     broad = {"skill_hash": skill_hash, "allowed_tools": "broad", "content": content}
     if len(raw) > 1024 * 1024 or "\ufffd" in text or not lines or lines[0].rstrip() != "---" or end is None:
@@ -434,8 +436,8 @@ def inspect_skill(skill_dir: str) -> dict:
     if "metadata" in meta and not (isinstance(meta["metadata"], dict)
                                    and all(isinstance(v, (str, int, float, bool)) for v in meta["metadata"].values())):
         return broad
-    body = "\n".join(lines[end + 1:])
-    if has_scripts or re.search(r"!`", body):
+    # Inline commands anywhere in SKILL.md, also in front matter values and ```! fences.
+    if has_scripts or "!`" in text or re.search(r"(?m)^\s*(?:`{3,}|~{3,})\s*!", text):
         return broad  # scripts, executables and inline !`command` lines run code whatever the tools say
     if "allowed-tools" in meta:
         tools = "restricted" if _tools_restricted(meta["allowed-tools"]) else "broad"

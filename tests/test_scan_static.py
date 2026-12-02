@@ -160,7 +160,8 @@ def _jail_works() -> bool:
     return r.returncode == 0
 
 
-@unittest.skipUnless(_jail_works(), "needs Linux with unprivileged user namespaces")
+# In CI the jail tests must run: a skip there would hide a jail that never worked (RT1 review).
+@unittest.skipUnless(_jail_works() or os.environ.get("CI"), "needs Linux with unprivileged user namespaces")
 class TestLinuxJail(Base):
     """Real jail, fake (hostile) scanner."""
 
@@ -450,7 +451,8 @@ class TestLlmProxy(unittest.TestCase):
         self.assertNotIn("x-api-key", up["headers"])
 
 
-@unittest.skipUnless(_jail_works(), "needs Linux with unprivileged user namespaces")
+# In CI the jail tests must run: a skip there would hide a jail that never worked (RT1 review).
+@unittest.skipUnless(_jail_works() or os.environ.get("CI"), "needs Linux with unprivileged user namespaces")
 class TestLinuxJailLlmRelay(Base):
     """Real jail, fake scanner: the only way out is the relay to the host proxy."""
 

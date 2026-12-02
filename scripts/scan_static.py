@@ -106,6 +106,8 @@ if libc.mount(None, b"/skill", None, MS_REMOUNT | MS_BIND, None) == 0:
     bad.append("remount allowed")
 if libc.mount(b"none", b"/work", b"tmpfs", 0, None) == 0:
     bad.append("tmpfs mount allowed")
+if libc.unshare(0x10000000) == 0:  # CLONE_NEWUSER: a nested namespace would hold capabilities again
+    bad.append("nested user namespace allowed")
 ifs = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else None
 if ifs not in (None, ["lo"]):
     bad.append("interfaces " + ",".join(ifs))
@@ -307,6 +309,20 @@ def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
     }
 
 
+def _check_prefix(p: str) -> None:
+    """A prefix bound into the jail must look like a Python install and not expose wide host
+    folders (RT1 review issue 9): bin/python*, lib/python*, at least three levels deep, and not
+    an ancestor of the home, temp or repository folder."""
+    import glob
+    real = os.path.realpath(p)
+    deep = len([x for x in real.split(os.sep) if x]) >= 3
+    looks = glob.glob(os.path.join(real, "bin", "python*")) and glob.glob(os.path.join(real, "lib", "python*"))
+    shadow = [os.path.expanduser("~"), tempfile.gettempdir(), os.path.dirname(HERE)]
+    covers = any(os.path.realpath(x) == real or os.path.realpath(x).startswith(real + os.sep) for x in shadow)
+    if not (deep and looks) or covers:
+        raise ScanError("interpreter prefix is not a plain Python install: " + real[:120])
+
+
 def interpreter_prefixes(python: str) -> str:
     """Every prefix along the interpreter's symlink chain (newer uv adds a version alias link,
     RT1-08), ":"-separated for scan_jail.sh; prefixes under /usr are already in the jail."""
@@ -323,6 +339,10 @@ def interpreter_prefixes(python: str) -> str:
     real = os.path.dirname(os.path.dirname(os.path.realpath(python)))
     if not real.startswith("/usr/") and real not in prefixes:
         prefixes.append(real)
+    own = os.path.dirname(os.path.dirname(os.path.abspath(python)))  # the venv: bound as the tool folder
+    prefixes = [p for p in prefixes if p not in ("/usr", own)]
+    for p in prefixes:
+        _check_prefix(p)
     if any(":" in p for p in prefixes):
         raise ScanError("interpreter path contains ':'")
     return ":".join(prefixes) or "-"
@@ -367,7 +387,17 @@ def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], pr
             return rc, f.read()
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        shutil.rmtree(copy, ignore_errors=True)
+        _remove_copy(copy)
+
+
+def _remove_copy(root: str) -> None:
+    """The private copy has read-only folders; make them writable so a non-root user can
+    remove it (RT1 review issue 8). Hostile content must not stay behind in the temp folder."""
+    for dirpath, dirs, _ in os.walk(root):
+        for d in dirs:
+            os.chmod(os.path.join(dirpath, d), 0o700)
+    os.chmod(root, 0o700)
+    shutil.rmtree(root)
 
 
 def _copy_tree(src: str, dst: str) -> None:

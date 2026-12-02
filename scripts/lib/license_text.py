@@ -91,7 +91,11 @@ def _latin_only(s: str) -> bool:
 _LICENSE_WORDS = re.compile(
     r"(?i)\b(?:use|used|usage|only|licen[cs]e[ds]?|licensing|commercial|permission|permitted|grant(?:ed|s)?|"
     r"terms?|agreement|evaluation|production|redistribut\w*|restrict\w*|prohibit\w*|paid|fee|subscription|"
-    r"except|unless|non|trial|personal|internal|copyleft)\b")
+    r"except|unless|non|trial|personal|internal|copyleft|non" r"commercial|non-" r"commercial|solely|purposes?|"
+    r"resale|resell\w*|sale|proprietary|confidential|derivatives?|derivative|unlicensed|sublicens\w*|"
+    r"forbidden|academic|research|outside|not|without|limited|may|must|shall|allowed|reserved|"
+    r"private|exclusive\w*|educational|sell|copy|copying|distribut\w*|modif\w*|rights?)\b")
+_SUFFIX = r"(?:inc|ltd|llc|corp|co|gmbh|pbc|plc|ag|pty|s\.a|b\.v)\.?"
 
 
 def _is_copyright_line(line: str) -> bool:
@@ -110,10 +114,25 @@ def _is_copyright_line(line: str) -> bool:
     # company abbreviation, and only names may follow it).
     # RT1-06: text in <...> must be an e-mail address or a URL, and the owner may not use
     # licence vocabulary (a rider dressed up as a company name).
-    for inner in re.findall(r"<([^>]*)>", owner):
-        if not re.fullmatch(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://[\w.-]+(?:/[\w./%~-]*)?", inner.strip()):
+    # RT1 review issue 6: shape, not only words. <...> and (...) hold only an e-mail address or a
+    # bare host URL; a comma only before a company suffix; at most 6 owner words.
+    contact = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://[\w-]+(?:\.[\w-]+)+/?"
+    for inner in re.findall(r"<([^>]*)>|\(([^)]*)\)", owner):
+        inner = (inner[0] or inner[1]).strip()
+        if not re.fullmatch(contact, inner):
             return False
-    if _LICENSE_WORDS.search(owner):
+    if re.search(r"[<>()]", re.sub(r"<[^>]*>|\([^)]*\)", "", owner)):
+        return False
+    if re.search(r"https?://\S*?[\w-]/[^\s>)]", owner):
+        return False  # URL with a path
+    if _LICENSE_WORDS.search(re.sub(r"<[^>]*>|\([^)]*\)|\S+@\S+|https?://\S+", " ", owner)):
+        return False
+    bare = re.sub(r"<[^>]*>|\([^)]*\)|\S+@\S+|https?://\S+", " ", owner)
+    bare = re.sub(r"^\s*-\s*present\b", " ", bare, flags=re.I)
+    bare = re.sub(r",\s*" + _SUFFIX + r"(?=\s|$|,)", " ", bare, flags=re.I)
+    if "," in bare.strip(" ,"):
+        return False
+    if len(re.findall(r"[A-Za-z][A-Za-z'.-]*", bare)) > 6:
         return False
     probe = re.sub(r"<[^>]*>|\S+@\S+|https?://\S+|\b[\w-]+(?:\.[\w-]+)+/?", " ", owner)
     probe = probe.replace("(", " ").replace(")", " ")

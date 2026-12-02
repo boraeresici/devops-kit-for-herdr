@@ -4,7 +4,8 @@
 
 Runs inside the jail as the namespace root, after scan_jail.sh has built the mounts:
   1. brings "lo" up (the LLM relay needs 127.0.0.1; nothing else exists in this netns);
-  2. sets resource limits (file size, open files, no core dumps);
+  2. sets resource limits (file size, open files, processes, no core dumps) and allows no
+     user namespace below the one created in step 3;
   3. enters a second user + mount namespace, maps uid/gid 1000 there to the jail root, and
      switches to 1000: the mounts copied into the new namespace are locked, and the process
      has no capabilities, so "mount -o remount,rw" and new mounts fail with EPERM;
@@ -52,6 +53,10 @@ def main(argv: list) -> None:
     for res, value in ((resource.RLIMIT_FSIZE, 1 << 30), (resource.RLIMIT_NOFILE, 4096),
                        (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, 2048)):
         resource.setrlimit(res, (value, value))
+    # RT1 review issue 7: this unshare is the last user namespace allowed below the jail. The
+    # limit is per user namespace and counts descendants, so the scanner cannot nest another one
+    # (where it would hold full capabilities again, e.g. to mount a huge tmpfs).
+    write("/proc/sys/user/max_user_namespaces", "1")
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0:
         sys.exit(f"jail_drop: unshare failed (errno {ctypes.get_errno()})")
