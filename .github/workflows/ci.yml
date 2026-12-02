@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege by default. No secrets are used in this workflow, so fork PRs are safe.
+permissions:
+  contents: read
+
+# TODO(S1.4, before first signed release): pin every action to a full commit SHA,
+# add CODEOWNERS for .github/ and scripts/ci/, and a library.lock verify job.
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "jsonschema[format]==4.*" "pyyaml==6.*"
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Schemas are valid
+        run: |
+          python - <<'EOF'
+          import json, glob
+          from jsonschema import Draft202012Validator as V
+          for f in glob.glob("schemas/*.schema.json"):
+              V.check_schema(json.load(open(f))); print("ok", f)
+          EOF
+
+  licenses:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: License gate (no copyleft, library/ licenses listed)
+        run: python scripts/ci/check_licenses.py
+      - name: REUSE compliance
+        uses: fsfe/reuse-action@v5
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: DCO sign-off
+        run: bash scripts/ci/check_dco.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"

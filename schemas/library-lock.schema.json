@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/boraeresici/devops-kit-for-herdr/schemas/library-lock.schema.json",
+  "title": "hdk library.lock \u2014 approved, vendored skills",
+  "description": "Structural checks only. verify additionally enforces: unique id/path/content_hash; path == library/<profile>/<id>; no skill hash or (id, upstream.commit) appears in 'yanked'; release compared as integer tuple and not lower than the installed one or the signed minimum.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "release",
+    "generated_at",
+    "skills"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "release": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})(?![\\s\\S])"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+    },
+    "min_release": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})(?![\\s\\S])",
+      "description": "Installers refuse any library release lower than this."
+    },
+    "skills": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "profile",
+          "path",
+          "upstream",
+          "license",
+          "content_hash",
+          "scan",
+          "review"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,63}(?![\\s\\S])"
+          },
+          "profile": {
+            "enum": [
+              "core",
+              "observability-lite",
+              "observability-full",
+              "cloudflare",
+              "coolify",
+              "terraform",
+              "kubernetes"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^library/[a-z0-9-]{2,40}/[a-z0-9][a-z0-9-]{1,63}(?![\\s\\S])",
+            "description": "Must equal library/<profile>/<id>; enforced by verify (cross-field)."
+          },
+          "upstream": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "repo",
+              "commit",
+              "path"
+            ],
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^https://github\\.com/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}(?![\\s\\S])"
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 200,
+                "pattern": "^(?!\\.git(?:/|(?![\\s\\S])))(?![.-])[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,99}(/(?!\\.git(?:/|(?![\\s\\S])))(?![.-])[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,99}){0,9}(?![\\s\\S])"
+              }
+            }
+          },
+          "license": {
+            "enum": [
+              "MIT",
+              "Apache-2.0",
+              "BSD-2-Clause",
+              "BSD-3-Clause",
+              "MPL-2.0"
+            ]
+          },
+          "content_hash": {
+            "type": "string",
+            "pattern": "^sha256-tree-v1:[0-9a-f]{64}(?![\\s\\S])"
+          },
+          "scan": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "skillspector_version",
+              "static_score",
+              "llm_score",
+              "skillshare_audit",
+              "complete",
+              "scanned_at"
+            ],
+            "properties": {
+              "skillspector_version": {
+                "type": "string",
+                "maxLength": 80,
+                "pattern": "^[A-Za-z0-9_.+@-]{1,80}(?![\\s\\S])"
+              },
+              "static_score": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "llm_score": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 50,
+                "description": "LLM stage is mandatory for approval."
+              },
+              "skillshare_audit": {
+                "const": "pass"
+              },
+              "semgrep": {
+                "enum": [
+                  "pass",
+                  "n/a"
+                ]
+              },
+              "complete": {
+                "const": true
+              },
+              "scanned_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+              }
+            }
+          },
+          "review": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reviewer",
+              "reviewed_at",
+              "prod_write"
+            ],
+            "properties": {
+              "reviewer": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]+(?![\\s\\S])"
+              },
+              "reviewed_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+              },
+              "prod_write": {
+                "type": "boolean",
+                "description": "Skill can change production systems: human review regardless of score; clicks require confirmation."
+              },
+              "notes": {
+                "type": "string",
+                "maxLength": 1000,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]*(?![\\s\\S])"
+              }
+            }
+          },
+          "added_in": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})\\.(0|[1-9][0-9]{0,4})(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "yanked": {
+      "type": "array",
+      "description": "Never install again (advisories).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason",
+          "yanked_at"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "content_hash"
+            ]
+          },
+          {
+            "required": [
+              "id",
+              "upstream_commit"
+            ]
+          }
+        ],
+        "properties": {
+          "content_hash": {
+            "type": "string",
+            "pattern": "^sha256-tree-v1:[0-9a-f]{64}(?![\\s\\S])"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,63}(?![\\s\\S])"
+          },
+          "upstream_commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]*(?![\\s\\S])"
+          },
+          "advisory": {
+            "type": "string",
+            "pattern": "^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/%#?=&-]{0,400}(?![\\s\\S])"
+          },
+          "yanked_at": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+          }
+        }
+      }
+    }
+  }
+}

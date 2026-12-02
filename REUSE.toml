@@ -1,0 +1,23 @@
+# Machine-readable licensing map (REUSE specification, https://reuse.software)
+version = 1
+
+# Everything in this repository: code, scripts, Herdr layout/mods, collector,
+# widgets, CI, Herdr-devops' own skills and documentation.
+# "closest" lets per-file SPDX headers (e.g. in vendored third-party files)
+# win over this default.
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Bora Eresici"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Files derived from Herdr's own layouts/mods (Herdr is also Apache-2.0) keep
+# the same license; add Herdr's copyright line to the file header.
+
+# Third-party library: each skill keeps its upstream licence (override).
+# CI fails if any library/ path lacks an override block. Example:
+# [[annotations]]
+# path = "library/core/docker-dockerfile/**"
+# precedence = "override"
+# SPDX-FileCopyrightText = "Docker, Inc."
+# SPDX-License-Identifier = "Apache-2.0"

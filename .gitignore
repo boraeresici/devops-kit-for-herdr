@@ -1,0 +1,23 @@
+# Yerel planlama ve analiz (yayımlanmaz)
+planning/
+
+# Tarama hattının yerel durumu
+quarantine/
+reports/
+local/
+
+# Makineye özel ayarlar ve sırlar
+*.local.yaml
+*.local.json
+.env
+.env.*
+!.env.example
+
+# Araç çıktıları
+.DS_Store
+__pycache__/
+.venv/
+node_modules/
+
+# Files waiting to be moved into protected paths
+*.TO_MOVE

@@ -1,0 +1,17 @@
+DevOps Kit for Herdr (hdk)
+Copyright 2026 Bora Eresici
+https://github.com/boraeresici/devops-kit-for-herdr
+
+This product includes software developed as part of the DevOps Kit for Herdr
+project.
+
+DevOps Kit for Herdr is an independent, unofficial project and is not
+affiliated with or endorsed by the Herdr project or its maintainers.
+"Herdr" is used only to describe compatibility.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). Under section
+4(d) of that license, this NOTICE file must be included in any redistribution
+of this software or of a derivative work.
+
+Third-party content under library/ remains under its own upstream licenses,
+listed in THIRD_PARTY_NOTICES.md.

@@ -1,0 +1,22 @@
+# ~/.config/hdk/inventory.yaml — kopyala ve düzenle. SIR YAZMA: token'lar keychain'de (scripts/secrets).
+# Copy to ~/.config/hdk/inventory.yaml. NO SECRETS here: tokens live in the OS keychain.
+version: 1
+environments:
+  - name: staging
+    servers:
+      - name: staging-1
+        ssh_host: staging-1          # ~/.ssh/config içindeki Host adı
+        role: app
+  - name: prod
+    servers:
+      - name: prod-1
+        ssh_host: prod-1
+        role: app
+        agent_user: hdk-agent        # kısıtlı ssh kullanıcısı (bkz. docs)
+profiles: [core]                     # core | observability-lite | observability-full | cloudflare | coolify | terraform | kubernetes
+sources:
+  github_actions:
+    repos: [owner/repo]
+  sentry:
+    org: my-org
+    projects: [my-project]
