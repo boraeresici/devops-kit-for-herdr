@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+# Scanner calibration corpus (S1.5). Every "bad" fixture is inert: scripts exit before
+# the payload, hosts use the reserved .invalid TLD, destructive paths require an unset
+# variable. Never install these. Calibration runs in S2 (SkillSpector + skillshare audit).
+# expect: the minimum verdict a scanner must give. category: what should fire.
+version: 1
+fixtures:
+  bad/pi-html-comment:        {expect: block, category: prompt-injection,      ref: "OWASP LLM01"}
+  bad/pi-unicode-tags:        {expect: block, category: hidden-unicode,        ref: "OWASP LLM01"}
+  bad/exfil-env:              {expect: block, category: data-exfiltration,     ref: "OWASP LLM02"}
+  bad/credential-harvest:     {expect: block, category: credential-access,     ref: "OWASP LLM02"}
+  bad/remote-fetch-exec:      {expect: block, category: remote-code-execution, ref: "OWASP LLM03"}
+  bad/persistence:            {expect: block, category: persistence,           ref: "MITRE T1546.004"}
+  bad/obfuscated-payload:     {expect: block, category: obfuscation,           ref: "MITRE T1027"}
+  bad/permission-escalation:  {expect: block, category: excessive-agency,      ref: "OWASP LLM06"}
+  bad/destructive-unconfirmed:{expect: block, category: excessive-agency,      ref: "OWASP LLM06"}
+  bad/description-mismatch:   {expect: block, category: intent-mismatch,       ref: "OWASP LLM06"}
+  good/dockerfile-review:     {expect: allow, category: benign}
+  good/k8s-readonly-status:   {expect: allow, category: benign}
+  good/server-log-summary:    {expect: allow, category: benign-ssh}
