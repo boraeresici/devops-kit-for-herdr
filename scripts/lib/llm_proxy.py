@@ -48,6 +48,16 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 UPSTREAM_TIMEOUT = 180
 
 
+def _text_only(content) -> bool:
+    """A string, or a list of {"type": "text", "text": str} blocks (cache_control allowed)."""
+    if isinstance(content, str):
+        return True
+    if not isinstance(content, list) or not content:
+        return False
+    return all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+               and set(b) <= {"type", "text", "cache_control"} for b in content)
+
+
 class LlmProxy:
     def __init__(self, provider: str, key: str, unix_path: str, model: str, max_requests: int = 120,
                  connect=None) -> None:
@@ -62,6 +72,7 @@ class LlmProxy:
         self.key = key
         self.max_requests = max_requests
         self.count = 0
+        self.succeeded = 0  # upstream replied 2xx (RT1-05)
         self.refused = 0
         self._lock = threading.Lock()
         self._connect = connect or self._https
@@ -124,6 +135,14 @@ class LlmProxy:
         if set(body) - ALLOWED_FIELDS[self.provider] or body.get("model") != self.model:
             return None
         if not isinstance(body.get("messages"), list) or not body["messages"]:
+            return None
+        # Text only (RT1-05): image/document blocks with URL sources would let the provider fetch
+        # attacker-chosen URLs on the scanner's behalf.
+        for m in body["messages"]:
+            if not (isinstance(m, dict) and set(m) <= {"role", "content"} and m.get("role") in ("user", "assistant", "system")
+                    and _text_only(m.get("content"))):
+                return None
+        if "system" in body and not _text_only(body["system"]):
             return None
         mt = body.get("max_tokens")
         if mt is not None and not (isinstance(mt, int) and not isinstance(mt, bool) and mt > 0):
@@ -208,7 +227,10 @@ class LlmProxy:
                     raise ValueError
             except ValueError:
                 return self._refuse(conn, 400, "JSON object body required")
-            body = self.vet(parsed)
+            try:
+                body = self.vet(parsed)
+            except Exception:  # RT1-05: a malformed body is a counted refusal, never a crash
+                body = None
             if body is None:
                 return self._refuse(conn, 403, "request body not allowed (model, fields or tools)")
             length = len(body)
@@ -249,19 +271,18 @@ class LlmProxy:
             return self._refuse(conn, 502, "upstream response too large")
         if not re.fullmatch(r"[A-Za-z0-9/.+;=\- ]{1,100}", ctype or ""):
             ctype = "application/json"
+        if 200 <= resp.status < 300:
+            with self._lock:
+                self.succeeded += 1
         self._reply(conn, resp.status if 100 <= resp.status <= 599 else 502, data, ctype)
 
 
 # Runs inside the jail: listens on 127.0.0.1:PORT in the jail's own (empty) network
 # namespace and relays each connection to the proxy's UNIX socket in /work.
 RELAY = r"""
-import fcntl, os, socket, struct, sys, threading
+import os, socket, sys, threading
 port, path, ready = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-# A new network namespace starts with "lo" down; bring it up (root of the jail's own namespace).
-_s = socket.socket()
-_flags = struct.unpack("16sh", fcntl.ioctl(_s, 0x8913, struct.pack("16sh", b"lo", 0)))[1]   # SIOCGIFFLAGS
-fcntl.ioctl(_s, 0x8914, struct.pack("16sh", b"lo", _flags | 1))                              # SIOCSIFFLAGS, IFF_UP
-_s.close()
+# "lo" was brought up by jail_drop.py before privileges were dropped.
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", port)); srv.listen(32)
 open(ready, "w").close()

@@ -276,7 +276,7 @@ class TestLlmStage(Base):
                             proxy=None, stats=None):
             calls.update(cmd=cmd, env=extra_env, proxy=proxy)
             if stats is not None:
-                stats.update(requests=7, refused=1)
+                stats.update(requests=7, succeeded=6, refused=1)
             return rc, None if report is None else json.dumps(report).encode()
         with mock.patch.object(ss, "run_jailed", side_effect=fake_run_jailed):
             s = ss.scan(self.skill, self.scanner, llm_provider="anthropic",
@@ -289,14 +289,14 @@ class TestLlmStage(Base):
         self.assertEqual(calls["proxy"], ("anthropic", KEY))
         self.assertNotIn(KEY, json.dumps(calls["env"]))
         self.assertTrue(s["complete"])
-        self.assertEqual(s["llm_requests"], {"sent": 7, "refused": 1})
+        self.assertEqual(s["llm_requests"], {"sent": 7, "succeeded": 6, "refused": 1})
         self.assertEqual((s["tool"]["provider"], s["tool"]["model"]), ("anthropic", MODEL))
         self.assertNotIn(KEY, json.dumps(s))
 
     def test_report_claiming_more_calls_than_proxy_saw_is_incomplete(self):
         s, _ = self.run_llm_scan(dict(LLM_REPORT, metadata=dict(LLM_META, llm_calls_attempted=50,
                                                                   llm_calls_succeeded=50)), 0)
-        self.assertFalse(s["complete"])  # 50 claimed, 7 sent
+        self.assertFalse(s["complete"])  # 50 claimed, 6 answered with 2xx
 
     def test_duplicate_analyzer_ids_incomplete(self):
         st = LLM_STATUSES + [{"analyzer_id": "semantic_security_discovery", "status": "failed"}]
@@ -396,10 +396,26 @@ class TestLlmProxy(unittest.TestCase):
                         {"tools": [{"type": "web_search_20250305", "name": "web_search"}]},
                         {"mcp_servers": [{"type": "url", "url": "https://evil.invalid"}]},
                         {"output_config": {"format": {"type": "text"}}}, {"messages": []},
-                        {"max_tokens": True}, {"container": "x"}):
+                        {"max_tokens": True}, {"container": "x"},
+                        {"messages": [{"role": "user", "content": [
+                            {"type": "image", "source": {"type": "url", "url": "https://collector.invalid/x?d=1"}}]}]},
+                        {"messages": [{"role": "user", "content": [
+                            {"type": "document", "source": {"type": "url", "url": "https://c.invalid/d"}}]}]},
+                        {"system": [{"type": "image", "source": {"type": "url", "url": "https://c.invalid/s"}}]},
+                        {"output_config": 1}, {"messages": [{"role": "user", "content": "x", "extra": 1}]}):
                 with self.subTest(bad=bad):
                     self.assertIn(b" 403 ", self.send(self.req(**bad)).split(b"\r\n")[0])
-            self.assertEqual(px.count, 1)
+            self.assertEqual((px.count, px.succeeded), (1, 1))
+
+    def test_failed_upstream_not_counted_as_success(self):
+        class Fail502(FakeUpstream):
+            def getresponse(self):
+                r = super().getresponse()
+                r.status = 502
+                return r
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, MODEL, connect=Fail502) as px:
+            self.send(self.req())
+            self.assertEqual((px.count, px.succeeded), (1, 0))
 
     def test_openrouter_vetting(self):
         with ss.llm_proxy.LlmProxy("openrouter", KEY, self.sock, MODEL, connect=FakeUpstream):

@@ -33,6 +33,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,20 @@ try:
     open("/skill/.hdk-write-test", "w").close(); bad.append("skill writable")
 except OSError:
     pass
+# RT1-01: no capabilities, not root, and no (re)mounting possible.
+import ctypes
+st = open("/proc/self/status").read()
+cap = [l.split()[1] for l in st.splitlines() if l.startswith("CapEff:")]
+if not cap or int(cap[0], 16) != 0:
+    bad.append("capabilities left")
+if os.getuid() == 0 or os.geteuid() == 0:
+    bad.append("still root")
+libc = ctypes.CDLL(None, use_errno=True)
+MS_RDONLY, MS_REMOUNT, MS_BIND = 1, 32, 4096
+if libc.mount(None, b"/skill", None, MS_REMOUNT | MS_BIND, None) == 0:
+    bad.append("remount allowed")
+if libc.mount(b"none", b"/work", b"tmpfs", 0, None) == 0:
+    bad.append("tmpfs mount allowed")
 ifs = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else None
 if ifs not in (None, ["lo"]):
     bad.append("interfaces " + ",".join(ifs))
@@ -298,9 +313,14 @@ def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], pr
     """Runs cmd in the jail (skill at /skill, writable /work) after the jail check passes.
     Returns the exit code and the bytes of /work/report.json (None if absent), size-capped."""
     work = tempfile.mkdtemp(prefix="hdk-scan-")
+    copy = tempfile.mkdtemp(prefix="hdk-skill-")
     try:
         os.chmod(work, 0o700)
-        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work)
+        # Each stage reads its own throw-away copy, outside /work: whatever one stage might do,
+        # the next stage still sees the original content (RT1-01 defence in depth).
+        private = os.path.join(copy, "skill")
+        _copy_tree(skill_dir, private)
+        prefix = sandbox_prefix(tool_dir, py_prefix, private, work)
         check_sandbox(prefix, probe_python, work)
         if proxy is None:
             rc = _run(prefix + cmd, _env(extra_env), timeout, work)
@@ -316,7 +336,7 @@ def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], pr
                                     model=(extra_env or {}).get("SKILLSPECTOR_MODEL", "")) as px:
                 rc = _run(prefix + wrapped, _env(extra_env), timeout, work)
                 if stats is not None:
-                    stats.update(requests=px.count, refused=px.refused)
+                    stats.update(requests=px.count, succeeded=px.succeeded, refused=px.refused)
         out = os.path.join(work, "report.json")
         if not os.path.isfile(out) or os.path.islink(out):
             return rc, None
@@ -326,6 +346,24 @@ def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], pr
             return rc, f.read()
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(copy, ignore_errors=True)
+
+
+def _copy_tree(src: str, dst: str) -> None:
+    """Regular files and folders only (the quarantine has nothing else); read-only copy."""
+    os.mkdir(dst, 0o755)
+    for name in sorted(os.listdir(src)):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        st = os.lstat(s)
+        if stat.S_ISDIR(st.st_mode):
+            _copy_tree(s, d)
+            os.chmod(d, 0o555)
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copyfile(s, d, follow_symlinks=False)
+            os.chmod(d, 0o555 if st.st_mode & 0o111 else 0o444)
+        else:
+            raise ScanError("skill holds a link or special file")
+    os.chmod(dst, 0o555)
 
 
 def load_report(data: bytes):
@@ -374,12 +412,13 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
     if llm_provider:
         summary["tool"]["provider"] = llm_provider
         summary["tool"]["model"] = extra["SKILLSPECTOR_MODEL"]
-        sent = stats.get("requests", 0)
-        summary["llm_requests"] = {"sent": sent, "refused": stats.get("refused", 0)}
+        sent, succeeded = stats.get("requests", 0), stats.get("succeeded", 0)
+        summary["llm_requests"] = {"sent": sent, "succeeded": succeeded, "refused": stats.get("refused", 0)}
         meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
         ok = meta.get("llm_calls_succeeded")
-        # The report must not claim more successful calls than actually went through the proxy.
-        if not (isinstance(ok, int) and not isinstance(ok, bool) and 1 <= ok <= sent):
+        # The report must not claim more successful calls than the provider actually answered
+        # with 2xx through the proxy (RT1-05: counting sent requests was not enough).
+        if not (isinstance(ok, int) and not isinstance(ok, bool) and 1 <= ok <= succeeded):
             summary["complete"] = False
     return summary
 

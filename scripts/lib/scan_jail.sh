@@ -11,8 +11,11 @@
 # visible: no home folder, no /run, no /tmp, so no host UNIX sockets and no secrets.
 # The network namespace has only "lo" (the LLM stage talks to a host proxy through a UNIX
 # socket in /work, see llm_proxy.py); the PID namespace dies with its first process.
+# Last step (RT1-01): jail_drop.py brings "lo" up, sets rlimits, enters a second user+mount
+# namespace as uid 1000 with no capabilities, so the read-only mounts are locked, then execs.
 set -eu
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
+here=$(cd "$(dirname "$0")" && pwd)
 tool=$1; pyprefix=$2; skill=$3; work=$4; shift 5
 
 mount --make-rprivate /
@@ -38,6 +41,10 @@ printf 'scan:x:0:0::/work:/bin/sh\n' > "$root/etc/passwd"
 ro "$tool" "$tool"
 case "$pyprefix" in -|/usr|/usr/*) ;; *) ro "$pyprefix" "$pyprefix";; esac
 ro "$skill" /skill
+mkdir -p "$root/.hdk"
+: > "$root/.hdk/jail_drop.py"
+mount --bind "$here/jail_drop.py" "$root/.hdk/jail_drop.py"
+mount -o remount,bind,ro "$root/.hdk/jail_drop.py"
 mount --bind "$work" "$root/work"
 for n in null zero urandom random; do : > "$root/dev/$n"; mount --bind "/dev/$n" "$root/dev/$n"; done
 mount -t proc -o nosuid,nodev,noexec proc "$root/proc"
@@ -49,4 +56,4 @@ rmdir /old
 mount -o remount,ro,bind / 2>/dev/null || true  # a writable, empty tmpfs root is harmless
 cd /work
 export HOME=/work TMPDIR=/work PATH=/usr/bin:/bin
-exec "$@"
+exec /usr/bin/python3 -I /.hdk/jail_drop.py "$@"
