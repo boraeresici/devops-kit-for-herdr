@@ -8,5 +8,31 @@
     "uv_lock_sha256": "1f73e216079eea77a82bd830a06554ed67b79b669d56072b8ca6c8c973ea39ec",
     "python": "3.12",
     "license": "Apache-2.0"
+  },
+  "skillshare": {
+    "repo": "https://github.com/runkids/skillshare",
+    "tag": "v0.31.0",
+    "commit": "dab6d4fe96f30ca1d49a6b5e5f8fa3682b010b24",
+    "committed_at": "2026-11-24T21:32:20+08:00",
+    "license": "MIT",
+    "_note": "CI scanner pin (7-day cooldown). Your desktop skillshare may be newer; that is fine.",
+    "assets": {
+      "linux_amd64": [
+        "skillshare_0.31.0_linux_amd64.tar.gz",
+        "a2943d5dfeeec0b626a71c710d2fc1dbbfac556386fdb8cf4b8b2f4485e837c0"
+      ],
+      "linux_arm64": [
+        "skillshare_0.31.0_linux_arm64.tar.gz",
+        "938bb3e200390b55e5f996ee629df9c860bc898eab705fd52253dbf78febe852"
+      ],
+      "darwin_amd64": [
+        "skillshare_0.31.0_darwin_amd64.tar.gz",
+        "a31611a04b6ae9545a47e992af29f3d7cd28160b6cbfa7932f0a67cf489df677"
+      ],
+      "darwin_arm64": [
+        "skillshare_0.31.0_darwin_arm64.tar.gz",
+        "be98c287f7613fdd642c5f462f62e3b81b73a9353ea3508bb5937c175dd18c8d"
+      ]
+    }
   }
 }

@@ -217,42 +217,61 @@ def summarize(report: dict, skill_dir: str) -> dict:
     }
 
 
-def scan(skill_dir: str, binary: str) -> dict:
+def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], probe_python: str,
+               timeout: int = SCAN_TIMEOUT) -> tuple[int, bytes | None]:
+    """Runs cmd in the jail (skill at /skill, writable /work) after the jail check passes.
+    Returns the exit code and the bytes of /work/report.json (None if absent), size-capped."""
+    work = tempfile.mkdtemp(prefix="hdk-scan-")
+    try:
+        os.chmod(work, 0o700)
+        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work)
+        check_sandbox(prefix, probe_python, work)
+        rc = _run(prefix + cmd, _env(), timeout, work)
+        out = os.path.join(work, "report.json")
+        if not os.path.isfile(out) or os.path.islink(out):
+            return rc, None
+        if os.path.getsize(out) > MAX_REPORT_BYTES:
+            raise ScanError("scanner report too large")
+        with open(out, "rb") as f:
+            return rc, f.read()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def load_report(data: bytes):
+    try:
+        return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, UnicodeDecodeError):
+        raise ScanError("scanner report is not valid JSON") from None
+
+
+def check_skill_dir(skill_dir: str) -> str:
     if not os.path.isdir(skill_dir) or os.path.islink(skill_dir):
         raise ScanError("skill folder not found")
     if not os.path.isfile(os.path.join(skill_dir, "SKILL.md")):
         raise ScanError("SKILL.md missing in skill folder")
+    return os.path.realpath(skill_dir)
+
+
+def scan(skill_dir: str, binary: str) -> dict:
+    skill_dir = check_skill_dir(skill_dir)
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
         raise ScanError("skillspector not installed (run scripts/install_skillspector.sh)")
-    skill_dir = os.path.realpath(skill_dir)
     venv_bin = os.path.dirname(os.path.abspath(binary))
     tool_dir = os.path.dirname(os.path.dirname(venv_bin))           # .../skillspector
     python = os.path.join(venv_bin, "python")
     real_py = os.path.realpath(python)
     py_prefix = os.path.dirname(os.path.dirname(real_py)) if not real_py.startswith("/usr/") else "-"
-    work = tempfile.mkdtemp(prefix="hdk-scan-")
-    try:
-        os.chmod(work, 0o700)
-        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work)
-        check_sandbox(prefix, python, work)
-        rc = _run(prefix + [binary, "scan", "/skill", "--no-llm", "--format", "json",
-                            "--output", "/work/report.json"], _env(), SCAN_TIMEOUT, work)
-        out = os.path.join(work, "report.json")
-        # SkillSpector exits 1 for a high-risk result; any other code or no report is an error.
-        if rc not in (0, 1) or not os.path.isfile(out) or os.path.islink(out):
-            raise ScanError(f"skillspector failed (exit {rc})")
-        if os.path.getsize(out) > MAX_REPORT_BYTES:
-            raise ScanError("skillspector report too large")
-        try:
-            with open(out, encoding="utf-8") as f:
-                report = json.load(f, parse_constant=_reject_constant)
-        except (ValueError, UnicodeDecodeError):
-            raise ScanError("skillspector report is not valid JSON") from None
-        if report.get("multi_skill") if isinstance(report, dict) else True:
-            raise ScanError("unexpected skillspector report")
-        return summarize(report, skill_dir)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    rc, data = run_jailed(tool_dir, py_prefix, skill_dir,
+                          [binary, "scan", "/skill", "--no-llm", "--format", "json", "--output", "/work/report.json"],
+                          python)
+    # SkillSpector exits 1 for a high-risk result; any other code or no report is an error.
+    if rc not in (0, 1) or data is None:
+        raise ScanError(f"skillspector failed (exit {rc})")
+    report = load_report(data)
+    if not isinstance(report, dict) or report.get("multi_skill"):
+        raise ScanError("unexpected skillspector report")
+    return summarize(report, skill_dir)
 
 
 def main(argv: list[str]) -> int:
