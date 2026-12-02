@@ -9,7 +9,10 @@
 # files, the tool folder and the Python prefix read-only at their real paths, the skill
 # read-only at /skill and the work folder writable at /work. Nothing else of the host is
 # visible: no home folder, no /run, no /tmp, so no host UNIX sockets and no secrets.
-# The network namespace has only "lo"; the PID namespace dies with its first process.
+# The PID namespace dies with its first process. Normally the network namespace has only
+# "lo". With HDK_JAIL_NET=1 (LLM stage only, run without --net) the host network stays and
+# the files a resolver needs (/etc/resolv.conf, /etc/hosts, /etc/nsswitch.conf) are added
+# read-only; the filesystem stays as closed as above.
 set -eu
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
 tool=$1; pyprefix=$2; skill=$3; work=$4; shift 5
@@ -28,7 +31,9 @@ for d in /usr /bin /lib /lib64 /sbin; do
   if [ -L "$d" ]; then ln -s "$(readlink "$d")" "$root$d"; else ro "$d" "$d"; fi
 done
 mkdir -p "$root/etc" "$root/proc" "$root/dev" "$root/work" "$root/old"
-for f in /etc/ld.so.cache /etc/localtime /etc/ssl /etc/alternatives; do
+etc_files="/etc/ld.so.cache /etc/localtime /etc/ssl /etc/alternatives"
+[ "${HDK_JAIL_NET:-0}" = 1 ] && etc_files="$etc_files /etc/resolv.conf /etc/hosts /etc/nsswitch.conf /etc/gai.conf"
+for f in $etc_files; do
   [ -e "$f" ] || continue
   if [ -d "$f" ]; then ro "$f" "$f"
   else : > "$root$f"; mount --bind "$f" "$root$f"; mount -o remount,bind,ro "$root$f"; fi

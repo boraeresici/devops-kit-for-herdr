@@ -216,3 +216,106 @@ json.dump(rep, open("/work/report.json", "w"))
 
 if __name__ == "__main__":
     unittest.main()
+
+
+KEY = "sk-ant-test-" + "a" * 40
+LLM_META = {"llm_requested": True, "llm_available": True, "llm_degraded": False}
+LLM_STATUSES = [{"analyzer_id": "semantic_security_discovery", "status": "completed"},
+                {"analyzer_id": "semantic_developer_intent", "status": "not_applicable"},
+                {"analyzer_id": "static_yara", "status": "completed"}]
+
+
+class TestLlmStage(Base):
+    def test_llm_env_passes_only_named_variables(self):
+        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "x" * 40, "GITHUB_TOKEN": "y" * 40,
+               "HDK_LLM_MODEL": "claude-sonnet-5-5"}
+        env = ss.llm_env("anthropic", src)
+        self.assertEqual(set(env), {"HDK_JAIL_NET", "SKILLSPECTOR_PROVIDER", "ANTHROPIC_API_KEY", "SKILLSPECTOR_MODEL"})
+        self.assertEqual(env["SKILLSPECTOR_PROVIDER"], "anthropic")
+        o = ss.llm_env("openrouter", {"OPENROUTER_API_KEY": KEY})
+        self.assertEqual(o["SKILLSPECTOR_PROVIDER"], "openai_compatible")
+        self.assertEqual(o["SKILLSPECTOR_COMPAT_BASE_URL"], ss.OPENROUTER_URL)
+
+    def test_llm_env_rejects_missing_or_odd_values(self):
+        for provider, src in (("anthropic", {}), ("anthropic", {"ANTHROPIC_API_KEY": "short"}),
+                              ("anthropic", {"ANTHROPIC_API_KEY": KEY + "\nX=1"}),
+                              ("anthropic", {"ANTHROPIC_API_KEY": KEY, "HDK_LLM_MODEL": "a b"}),
+                              ("openai", {"OPENAI_API_KEY": KEY})):
+            with self.assertRaises(ss.ScanError):
+                ss.llm_env(provider, src)
+
+    def test_llm_complete_requires_real_llm_run(self):
+        good = dict(REPORT, metadata=LLM_META,
+                    analysis_completeness={"is_complete": True, "analyzer_statuses": LLM_STATUSES})
+        self.assertTrue(ss.summarize(good, self.skill, llm=True)["complete"])
+        self.assertEqual(ss.summarize(good, self.skill, llm=True)["tool"]["mode"], "llm")
+        bad_cases = [
+            dict(LLM_META, llm_available=False), dict(LLM_META, llm_requested=False),
+            dict(LLM_META, llm_degraded=True),
+        ]
+        for meta in bad_cases:
+            r = dict(good, metadata=meta)
+            self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"], meta)
+        for statuses in ([{"analyzer_id": "semantic_security_discovery", "status": "disabled"}],
+                         [{"analyzer_id": "semantic_security_discovery", "status": "failed"}],
+                         [{"analyzer_id": "static_yara", "status": "completed"}]):  # no semantic analyzer at all
+            r = dict(good, analysis_completeness={"is_complete": True, "analyzer_statuses": statuses})
+            self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"], statuses)
+        # the static scan of the same report stays complete
+        self.assertTrue(ss.summarize(dict(good, metadata={}), self.skill)["complete"])
+
+    def test_scan_with_llm_drops_no_llm_flag_and_passes_key_only(self):
+        envdump = os.path.join(self.d, "env.txt")
+        argdump = os.path.join(self.d, "args.txt")
+        rp = os.path.join(self.d, "report.json")
+        with open(rp, "w") as f:
+            json.dump(dict(REPORT, metadata=LLM_META,
+                           analysis_completeness={"is_complete": True, "analyzer_statuses": LLM_STATUSES}), f)
+        self._script("skillspector", f'env > "{envdump}"\necho "$@" > "{argdump}"\ncp "{rp}" ./report.json\nexit 0\n')
+        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "z" * 40}
+        with mock.patch.object(ss, "sandbox_prefix", return_value=[]) as sp:
+            s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ=src)
+        self.assertTrue(sp.call_args.kwargs["net"])
+        self.assertTrue(s["complete"])
+        self.assertNotIn("--no-llm", open(argdump).read())
+        env = open(envdump).read()
+        self.assertIn("ANTHROPIC_API_KEY=" + KEY, env)
+        self.assertNotIn("AWS_SECRET", env)
+        self.assertNotIn(KEY, json.dumps(s))
+
+
+@unittest.skipUnless(_jail_works(), "needs Linux with unprivileged user namespaces")
+class TestLinuxJailNetMode(unittest.TestCase):
+    """LLM mode keeps the network but the filesystem must stay closed."""
+
+    def test_net_mode_probe_passes_in_real_jail(self):
+        work = tempfile.mkdtemp(prefix="hdk-netjail-")
+        skill = tempfile.mkdtemp(prefix="hdk-netskill-")
+        try:
+            prefix = ss.sandbox_prefix("/usr", "-", skill, work, net=True)
+            self.assertNotIn("--net", prefix)
+            ss.check_sandbox(prefix, sys.executable, work, net=True)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(skill, ignore_errors=True)
+
+    def test_net_mode_still_detects_open_filesystem(self):
+        weak = ["unshare", "--user", "--map-root-user", "--"]  # network open AND no mount jail
+        with self.assertRaisesRegex(ss.ScanError, "jail check failed"):
+            ss.check_sandbox(weak, sys.executable, tempfile.gettempdir(), net=True)
+
+
+class TestLlmExitCodes(Base):
+    def test_exit_2_with_report_is_incomplete_not_error_in_llm_mode(self):
+        degraded = dict(REPORT, metadata=dict(LLM_META, llm_available=False, llm_degraded=True),
+                        analysis_completeness={"is_complete": True, "analyzer_statuses": [
+                            {"analyzer_id": "semantic_security_discovery", "status": "failed"}]})
+        self.fake_scanner(degraded, 2)
+        s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
+        self.assertFalse(s["complete"])
+        # without the LLM stage, exit 2 stays an error; and no report is always an error
+        with self.assertRaisesRegex(ss.ScanError, "exit 2"):
+            ss.scan(self.skill, self.scanner)
+        self.fake_scanner(degraded, 2, write=False)
+        with self.assertRaisesRegex(ss.ScanError, "exit 2"):
+            ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})

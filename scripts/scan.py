@@ -7,8 +7,9 @@
 Stages (all in the scanner jail from scan_static.py, all offline):
   skillspector  static SkillSpector (scan_static.scan)
   skillshare    `skillshare audit` (pinned CLI)
-Not yet: the LLM stage (needs an API key and network; designed with S2.5 for CI only)
-and semgrep. They are listed as "not_run" so the decision policy (S2.4) can see it.
+  llm           SkillSpector with its LLM analyzers, only when HDK_LLM_PROVIDER is set
+                (anthropic | openrouter; CI secret, D9). Same jail, but with network.
+Not yet: semgrep. Stages that did not run are listed as "not_run" for the policy (S2.4).
 
 The result is keyed by the skill's sha256-tree-v1 content hash plus the tool pins, and
 cached under --cache-dir; a cached result is reused only if every key part matches.
@@ -97,19 +98,24 @@ def scan_skillshare(skill_dir: str, binary: str) -> dict:
     return summarize_skillshare(ss.load_report(data), skill_dir)
 
 
-def cache_key(content_hash: str) -> str:
+def cache_key(content_hash: str, llm: str | None = None) -> str:
     parts = {"content_hash": content_hash, "pipeline": PIPELINE_VERSION,
-             "skillspector": PINS["skillspector"]["commit"], "skillshare": PINS["skillshare"]["commit"]}
+             "skillspector": PINS["skillspector"]["commit"], "skillshare": PINS["skillshare"]["commit"],
+             "llm": llm}
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
-def run(skill_dir: str, *, skillspector: str, skillshare: str, cache_dir: str | None) -> dict:
+def run(skill_dir: str, *, skillspector: str, skillshare: str, cache_dir: str | None,
+        environ: dict | None = None) -> dict:
     skill_dir = ss.check_skill_dir(skill_dir)
+    environ = os.environ if environ is None else environ
+    provider = environ.get("HDK_LLM_PROVIDER") or None
+    llm_id = f"{provider}:{environ.get('HDK_LLM_MODEL') or 'default'}" if provider else None
     try:
         chash = ch.tree_hash(skill_dir)
     except ch.ContentHashError as e:
         raise ss.ScanError(f"content hash failed: {e}") from None
-    key = cache_key(chash)
+    key = cache_key(chash, llm_id)
     path = os.path.join(cache_dir, key + ".json") if cache_dir else None
     if path and os.path.isfile(path) and not os.path.islink(path):
         try:
@@ -123,7 +129,8 @@ def run(skill_dir: str, *, skillspector: str, skillshare: str, cache_dir: str | 
     stages = {
         "skillspector": ss.scan(skill_dir, skillspector),
         "skillshare": scan_skillshare(skill_dir, skillshare),
-        "llm": {"status": "not_run", "reason": "LLM stage runs in CI only (S2.5)"},
+        "llm": ss.scan(skill_dir, skillspector, llm_provider=provider, environ=environ) if provider
+        else {"status": "not_run", "reason": "HDK_LLM_PROVIDER not set (LLM stage runs in CI only, D9)"},
         "semgrep": {"status": "not_run", "reason": "not configured yet"},
     }
     # The skill must not have changed while it was being scanned.

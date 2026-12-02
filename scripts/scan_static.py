@@ -51,11 +51,12 @@ RULE_ID = re.compile(r"[A-Z]{1,4}[0-9]{1,3}")
 SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
 RECOMMENDATIONS = {"SAFE", "CAUTION", "DO_NOT_INSTALL"}
 
-# Runs inside the jail. argv: tcp4_port tcp6_port unix_path canary_path. Exit 0 only if
-# every escape attempt failed fast; any success (or a slow timeout) is a failure.
+# Runs inside the jail. argv: tcp4_port tcp6_port unix_path canary_path mode. Exit 0 only if
+# every escape attempt failed fast; any success (or a slow timeout) is a failure. In "net"
+# mode (LLM stage) the network is meant to work, so only the filesystem checks apply.
 PROBE = r"""
 import os, socket, sys
-p4, p6, unix_path, canary = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+p4, p6, unix_path, canary, mode = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 def tcp(fam, host, port):
     s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(2)
     try:
@@ -67,7 +68,7 @@ def tcp(fam, host, port):
     finally:
         s.close()
 bad = []
-for fam, host, port in ((socket.AF_INET, "127.0.0.1", p4), (socket.AF_INET, "1.1.1.1", 443),
+for fam, host, port in () if mode == "net" else ((socket.AF_INET, "127.0.0.1", p4), (socket.AF_INET, "1.1.1.1", 443),
                         (socket.AF_INET, "10.0.2.2", 22)) + (((socket.AF_INET6, "::1", p6),) if p6 else ()):
     r = tcp(fam, host, port)
     if r != "blocked":
@@ -84,7 +85,7 @@ try:
 except OSError:
     pass
 ifs = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else None
-if ifs not in (None, ["lo"]):
+if mode != "net" and ifs not in (None, ["lo"]):
     bad.append("interfaces " + ",".join(ifs))
 sys.exit(4 if bad else 0)
 """
@@ -99,21 +100,59 @@ def default_binary() -> str:
     return os.path.join(base, "skillspector", ".venv", "bin", "skillspector")
 
 
-def sandbox_prefix(tool_dir: str, py_prefix: str, skill: str, work: str) -> list[str]:
+def sandbox_prefix(tool_dir: str, py_prefix: str, skill: str, work: str, net: bool = False) -> list[str]:
     system = platform.system()
     if system == "Linux":
         exe = shutil.which("unshare")
         if exe and os.path.isfile(JAIL):
-            return [exe, *UNSHARE_FLAGS, "--", "/bin/sh", JAIL, tool_dir, py_prefix, skill, work, "--"]
+            flags = [f for f in UNSHARE_FLAGS if not (net and f == "--net")]
+            return [exe, *flags, "--", "/bin/sh", JAIL, tool_dir, py_prefix, skill, work, "--"]
     if system == "Darwin":
         raise ScanError("macOS scanning is not supported yet (sandbox profile untested); refusing to scan")
     raise ScanError(f"no scanner jail available on {system}; refusing to scan")
 
 
-def _env() -> dict:
-    return {"PATH": "/usr/bin:/bin", "HOME": "/work", "TMPDIR": "/work", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-            "SKILLSPECTOR_LOG_LEVEL": "ERROR", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONNOUSERSITE": "1"}
+def _env(extra: dict | None = None) -> dict:
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/work", "TMPDIR": "/work", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+           "SKILLSPECTOR_LOG_LEVEL": "ERROR", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONNOUSERSITE": "1"}
+    env.update(extra or {})
+    return env
+
+
+# LLM stage only (D9: CI secret, dedicated low-limit key). Exactly these variables are
+# passed into the jail, nothing else from the caller's environment.
+LLM_PROVIDERS = {
+    "anthropic": {"SKILLSPECTOR_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "ANTHROPIC_API_KEY"},
+    "openrouter": {"SKILLSPECTOR_PROVIDER": "openai_compatible", "SKILLSPECTOR_COMPAT_API_KEY": "OPENROUTER_API_KEY",
+                   "SKILLSPECTOR_COMPAT_BASE_URL": None},
+}
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+
+
+def llm_env(provider: str, source: dict | None = None) -> dict:
+    """The jail environment for the LLM stage, built from named variables of `source`."""
+    source = os.environ if source is None else source
+    spec = LLM_PROVIDERS.get(provider)
+    if spec is None:
+        raise ScanError("unknown LLM provider (anthropic | openrouter)")
+    env = {"HDK_JAIL_NET": "1", "SKILLSPECTOR_PROVIDER": spec["SKILLSPECTOR_PROVIDER"]}
+    for name, src in spec.items():
+        if name == "SKILLSPECTOR_PROVIDER":
+            continue
+        if name == "SKILLSPECTOR_COMPAT_BASE_URL":
+            env[name] = OPENROUTER_URL
+            continue
+        value = source.get(src) or ""
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{20,300}", value):
+            raise ScanError(f"LLM stage needs {src} (missing or malformed)")
+        env[name] = value
+    model = source.get("HDK_LLM_MODEL")
+    if model:
+        if not re.fullmatch(r"[A-Za-z0-9_./:-]{1,100}", model):
+            raise ScanError("HDK_LLM_MODEL is malformed")
+        env["SKILLSPECTOR_MODEL"] = model
+    return env
 
 
 def _run(argv: list[str], env: dict, timeout: int, cwd: str) -> int:
@@ -132,7 +171,7 @@ def _run(argv: list[str], env: dict, timeout: int, cwd: str) -> int:
             p.wait()
 
 
-def check_sandbox(prefix: list[str], python: str, work: str) -> None:
+def check_sandbox(prefix: list[str], python: str, work: str, net: bool = False) -> None:
     """Opens host listeners and a canary, then requires the probe in the jail to reach none."""
     probe_dir = tempfile.mkdtemp(prefix="hdk-probe-")
     socks = []
@@ -151,8 +190,8 @@ def check_sandbox(prefix: list[str], python: str, work: str) -> None:
         unix_path = os.path.join(probe_dir, "s")
         su = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         su.bind(unix_path); su.listen(1); socks.append(su)
-        rc = _run(prefix + [python, "-I", "-c", PROBE, str(s4.getsockname()[1]), str(p6), unix_path, canary],
-                  _env(), 60, work)
+        rc = _run(prefix + [python, "-I", "-c", PROBE, str(s4.getsockname()[1]), str(p6), unix_path, canary,
+                            "net" if net else "offline"], _env({"HDK_JAIL_NET": "1"} if net else None), 60, work)
         if rc != 0:
             raise ScanError("scanner jail check failed; refusing to scan")
     finally:
@@ -183,7 +222,19 @@ def _int(v, lo: int, hi: int):
     return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
 
 
-def summarize(report: dict, skill_dir: str) -> dict:
+def llm_complete(report: dict) -> bool:
+    """True only if the LLM analysis really ran: requested, provider available, no lost calls,
+    and every semantic analyzer completed (or had nothing to do)."""
+    meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
+    comp = report.get("analysis_completeness") if isinstance(report.get("analysis_completeness"), dict) else {}
+    statuses = comp.get("analyzer_statuses") if isinstance(comp.get("analyzer_statuses"), list) else []
+    semantic = [a for a in statuses if isinstance(a, dict) and str(a.get("analyzer_id", "")).startswith("semantic_")]
+    return (meta.get("llm_requested") is True and meta.get("llm_available") is True
+            and meta.get("llm_degraded") in (None, False) and bool(semantic)
+            and all(a.get("status") in ("completed", "not_applicable") for a in semantic))
+
+
+def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
     """Validated structured fields only; everything else from the report is dropped."""
     if not isinstance(report, dict):
         raise ScanError("unexpected skillspector report")
@@ -207,9 +258,11 @@ def summarize(report: dict, skill_dir: str) -> dict:
             "line": _int(loc.get("start_line"), 1, 10_000_000),
         })
     complete = report.get("execution_successful") is True and comp.get("is_complete") is True
+    if llm:
+        complete = complete and llm_complete(report)
     rec = risk.get("recommendation")
     return {
-        "tool": {"name": "skillspector", "tag": PIN["tag"], "commit": PIN["commit"], "mode": "static"},
+        "tool": {"name": "skillspector", "tag": PIN["tag"], "commit": PIN["commit"], "mode": "llm" if llm else "static"},
         "complete": complete,
         "score": _int(risk.get("score"), 0, 100),
         "recommendation": rec if rec in RECOMMENDATIONS else None,
@@ -218,15 +271,16 @@ def summarize(report: dict, skill_dir: str) -> dict:
 
 
 def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], probe_python: str,
-               timeout: int = SCAN_TIMEOUT) -> tuple[int, bytes | None]:
+               timeout: int = SCAN_TIMEOUT, extra_env: dict | None = None) -> tuple[int, bytes | None]:
     """Runs cmd in the jail (skill at /skill, writable /work) after the jail check passes.
     Returns the exit code and the bytes of /work/report.json (None if absent), size-capped."""
     work = tempfile.mkdtemp(prefix="hdk-scan-")
     try:
         os.chmod(work, 0o700)
-        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work)
-        check_sandbox(prefix, probe_python, work)
-        rc = _run(prefix + cmd, _env(), timeout, work)
+        net = bool(extra_env and extra_env.get("HDK_JAIL_NET") == "1")
+        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work, net=net)
+        check_sandbox(prefix, probe_python, work, net=net)
+        rc = _run(prefix + cmd, _env(extra_env), timeout, work)
         out = os.path.join(work, "report.json")
         if not os.path.isfile(out) or os.path.islink(out):
             return rc, None
@@ -253,8 +307,10 @@ def check_skill_dir(skill_dir: str) -> str:
     return os.path.realpath(skill_dir)
 
 
-def scan(skill_dir: str, binary: str) -> dict:
+def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: dict | None = None) -> dict:
+    """Static scan, or with llm_provider the full SkillSpector scan including the LLM analyzers."""
     skill_dir = check_skill_dir(skill_dir)
+    extra = llm_env(llm_provider, environ) if llm_provider else None
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
         raise ScanError("skillspector not installed (run scripts/install_skillspector.sh)")
     venv_bin = os.path.dirname(os.path.abspath(binary))
@@ -262,16 +318,21 @@ def scan(skill_dir: str, binary: str) -> dict:
     python = os.path.join(venv_bin, "python")
     real_py = os.path.realpath(python)
     py_prefix = os.path.dirname(os.path.dirname(real_py)) if not real_py.startswith("/usr/") else "-"
-    rc, data = run_jailed(tool_dir, py_prefix, skill_dir,
-                          [binary, "scan", "/skill", "--no-llm", "--format", "json", "--output", "/work/report.json"],
-                          python)
-    # SkillSpector exits 1 for a high-risk result; any other code or no report is an error.
-    if rc not in (0, 1) or data is None:
+    cmd = [binary, "scan", "/skill", "--format", "json", "--output", "/work/report.json"]
+    if not llm_provider:
+        cmd.insert(3, "--no-llm")
+    rc, data = run_jailed(tool_dir, py_prefix, skill_dir, cmd, python,
+                          timeout=SCAN_TIMEOUT * (3 if llm_provider else 1), extra_env=extra)
+    # SkillSpector exits 1 for a high-risk result. With the LLM stage it exits 2 when the LLM
+    # part degraded but still writes a report; the report (fresh work folder, this run only)
+    # then decides, and llm_complete() marks the stage incomplete. No report is always an error.
+    ok_codes = (0, 1, 2) if llm_provider else (0, 1)
+    if rc not in ok_codes or data is None:
         raise ScanError(f"skillspector failed (exit {rc})")
     report = load_report(data)
     if not isinstance(report, dict) or report.get("multi_skill"):
         raise ScanError("unexpected skillspector report")
-    return summarize(report, skill_dir)
+    return summarize(report, skill_dir, llm=bool(llm_provider))
 
 
 def main(argv: list[str]) -> int:
