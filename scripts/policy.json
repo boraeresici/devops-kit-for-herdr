@@ -1,0 +1,7 @@
+{
+  "_comment": "Decision policy settings (S2.4). Change only in a reviewed commit.",
+  "version": 1,
+  "_comment_require_llm": "false for now: the LLM stage does not exist yet. S2.5 turns this to true; then a scan without the LLM stage is rejected instead of sent to detailed review.",
+  "require_llm": false,
+  "max_waiver_days": 90
+}
