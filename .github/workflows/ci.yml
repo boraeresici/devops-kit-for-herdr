@@ -75,3 +75,31 @@ jobs:
           persist-credentials: false
       - name: DCO sign-off
         run: bash scripts/ci/check_dco.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+
+  # S2.3 / D8: the scan pipeline runs in CI only, in the Linux scanner jail.
+  # ubuntu-22.04 allows unprivileged user namespaces without changing any setting (decision A).
+  # No secrets here: static stages only.
+  scan-corpus:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "uv==0.11.32" "jsonschema[format]==4.*" "pyyaml==6.*"
+      - name: Scanner jail must work here (never skip silently)
+        working-directory: tests
+        run: python -c "import test_scan_static as t; assert t._jail_works(), 'scanner jail unavailable'"
+      - name: Install pinned scanners
+        run: |
+          export HDK_TOOLS="$RUNNER_TEMP/hdk-tools"
+          sh scripts/install_skillspector.sh
+          sh scripts/install_skillshare.sh
+      - name: Jail tests and corpus calibration with the real scanners
+        working-directory: tests
+        run: |
+          export HDK_TOOLS="$RUNNER_TEMP/hdk-tools"
+          python -m unittest -v test_scan_static.TestLinuxJail test_scan_pipeline.TestRealTools
