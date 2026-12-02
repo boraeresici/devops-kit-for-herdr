@@ -290,6 +290,7 @@ class TestLlmStage(Base):
         self.assertNotIn(KEY, json.dumps(calls["env"]))
         self.assertTrue(s["complete"])
         self.assertEqual(s["llm_requests"], {"sent": 7, "refused": 1})
+        self.assertEqual((s["tool"]["provider"], s["tool"]["model"]), ("anthropic", MODEL))
         self.assertNotIn(KEY, json.dumps(s))
 
     def test_report_claiming_more_calls_than_proxy_saw_is_incomplete(self):

@@ -372,6 +372,8 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
         raise ScanError("unexpected skillspector report")
     summary = summarize(report, skill_dir, llm=bool(llm_provider))
     if llm_provider:
+        summary["tool"]["provider"] = llm_provider
+        summary["tool"]["model"] = extra["SKILLSPECTOR_MODEL"]
         sent = stats.get("requests", 0)
         summary["llm_requests"] = {"sent": sent, "refused": stats.get("refused", 0)}
         meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}

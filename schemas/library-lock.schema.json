@@ -106,39 +106,102 @@
           "scan": {
             "type": "object",
             "additionalProperties": false,
+            "description": "Scores never gate anything; a human approved this exact content hash (see review).",
             "required": [
-              "skillspector_version",
-              "static_score",
-              "llm_score",
-              "skillshare_audit",
+              "pipeline",
+              "skillspector",
+              "skillshare",
+              "llm",
+              "decision",
               "complete",
               "scanned_at"
             ],
             "properties": {
-              "skillspector_version": {
-                "type": "string",
-                "maxLength": 80,
-                "pattern": "^[A-Za-z0-9_.+@-]{1,80}(?![\\s\\S])"
-              },
-              "static_score": {
+              "pipeline": {
                 "type": "integer",
-                "minimum": 0,
-                "maximum": 50
+                "minimum": 1,
+                "maximum": 100
               },
-              "llm_score": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 50,
-                "description": "LLM stage is mandatory for approval."
+              "skillspector": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tag",
+                  "commit"
+                ],
+                "properties": {
+                  "tag": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "pattern": "^[A-Za-z0-9_.+@-]{1,80}(?![\\s\\S])"
+                  },
+                  "commit": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+                  }
+                }
               },
-              "skillshare_audit": {
-                "const": "pass"
+              "skillshare": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tag"
+                ],
+                "properties": {
+                  "tag": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "pattern": "^[A-Za-z0-9_.+@-]{1,80}(?![\\s\\S])"
+                  }
+                }
               },
-              "semgrep": {
-                "enum": [
-                  "pass",
-                  "n/a"
-                ]
+              "llm": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "model"
+                ],
+                "description": "LLM stage is mandatory for approval.",
+                "properties": {
+                  "provider": {
+                    "enum": [
+                      "anthropic",
+                      "openrouter"
+                    ]
+                  },
+                  "model": {
+                    "type": "string",
+                    "maxLength": 100,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}(?![\\s\\S])"
+                  }
+                }
+              },
+              "decision": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "outcome",
+                  "policy_version",
+                  "document_sha256"
+                ],
+                "properties": {
+                  "outcome": {
+                    "enum": [
+                      "review_detailed",
+                      "review_light"
+                    ]
+                  },
+                  "policy_version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000000
+                  },
+                  "document_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                  }
+                }
               },
               "complete": {
                 "const": true

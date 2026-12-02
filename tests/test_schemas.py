@@ -45,7 +45,9 @@ def wd(**kw):
 SKILL = {"id": "docker-build", "profile": "core", "path": "library/core/docker-build",
          "upstream": {"repo": "https://github.com/docker/skills", "commit": "b" * 40, "path": "skills/build"},
          "license": "Apache-2.0", "content_hash": "sha256-tree-v1:" + "0" * 64,
-         "scan": {"skillspector_version": "1.2.3", "static_score": 5, "llm_score": 3, "skillshare_audit": "pass",
+         "scan": {"pipeline": 1, "skillspector": {"tag": "v2.13.7", "commit": "c" * 40}, "skillshare": {"tag": "v0.31.0"},
+                  "llm": {"provider": "anthropic", "model": "claude-sonnet-5-5"},
+                  "decision": {"outcome": "review_detailed", "policy_version": 1, "document_sha256": "d" * 64},
                   "complete": True, "scanned_at": "2026-12-02T07:00:00Z"},
          "review": {"reviewer": "bora", "reviewed_at": "2026-12-02T08:00:00Z", "prod_write": False}}
 
@@ -138,12 +140,28 @@ class Lock(unittest.TestCase):
         self.assertTrue(valid("library-lock", lock()))
 
     def test_scan_gates(self):
-        for path, val in [("skillshare_audit", "fail"), ("llm_score", None), ("static_score", 51),
-                          ("complete", False), ("scanned_at", "nope")]:
+        for path, val in [(("decision", "outcome"), "reject"), (("decision", "outcome"), "review_medium"),
+                          (("decision", "document_sha256"), "d" * 63), (("decision", "document_sha256"), "d" * 64 + "\n"),
+                          (("llm",), None), (("llm", "provider"), "openai"), (("llm", "model"), "m" * 101),
+                          (("skillspector", "commit"), "c" * 39), (("skillshare",), {}), (("pipeline",), 0),
+                          (("complete",), False), (("scanned_at",), "nope"), (("static_score",), 5)]:
             s = copy.deepcopy(SKILL)
-            s["scan"][path] = val
-            with self.subTest(field=path):
+            node = s["scan"]
+            for k in path[:-1]:
+                node = node[k]
+            node[path[-1]] = val
+            with self.subTest(field=path, val=val):
                 self.assertFalse(valid("library-lock", lock(skills=[s])))
+
+    def test_scan_required_fields(self):
+        for k in ["pipeline", "skillspector", "skillshare", "llm", "decision", "complete", "scanned_at"]:
+            s = copy.deepcopy(SKILL)
+            del s["scan"][k]
+            with self.subTest(missing=k):
+                self.assertFalse(valid("library-lock", lock(skills=[s])))
+        s = copy.deepcopy(SKILL)
+        s["scan"]["decision"]["outcome"] = "review_light"
+        self.assertTrue(valid("library-lock", lock(skills=[s])))
 
     def test_release_format(self):
         for r in ["01.0.0", "1.0", "1.0.0-rc1", "1.0.0\n"]:
