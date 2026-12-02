@@ -1,0 +1,12 @@
+{
+  "_comment": "Pinned external tools (S0.5 / S2.2). Change only in a reviewed commit; upstream releases wait 7 days (DECISIONS D4).",
+  "skillspector": {
+    "repo": "https://github.com/NVIDIA/SkillSpector",
+    "tag": "v2.13.7",
+    "commit": "c323ad4c43e3c8f2de051572cc25b2711d11e648",
+    "committed_at": "2026-11-23T21:58:20-08:00",
+    "uv_lock_sha256": "1f73e216079eea77a82bd830a06554ed67b79b669d56072b8ca6c8c973ea39ec",
+    "python": "3.12",
+    "license": "Apache-2.0"
+  }
+}

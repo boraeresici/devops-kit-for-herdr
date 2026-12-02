@@ -1,0 +1,287 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+"""Static SkillSpector scan of one quarantined skill, in a jail (S2.2).
+
+    python3 scripts/scan_static.py <skill-dir> [--out summary.json] [--skillspector PATH]
+
+Threat: the skill is hostile and may exploit a parser bug in the scanner. The scanner
+must then be unable to reach anything:
+- Linux only for now. The pinned SkillSpector (scripts/pins.json, --no-llm) runs under
+  `unshare --user --map-root-user --net --mount --pid --ipc --uts --fork --kill-child`
+  and scripts/lib/scan_jail.sh: a fresh root with read-only system folders, the tool
+  read-only, the skill read-only at /skill, and only /work writable. No home folder,
+  no /run or /tmp of the host, so no secrets and no host UNIX sockets (docker,
+  ssh-agent, D-Bus). The network namespace has only "lo"; all processes die with it.
+- macOS is refused until a sandbox profile has been tested on a real Mac.
+- Before scanning, a probe in the same jail must fail to: reach the host over TCP
+  (127.0.0.1, ::1 listeners opened here) and the internet, connect to a host UNIX
+  socket, read a canary file outside the jail, write into the skill. It must also see
+  only the "lo" interface. Otherwise the scan is refused. There is no unsandboxed mode.
+- The scanner gets a minimal environment (no API keys).
+- The scanner's report is untrusted too: the summary keeps only validated fields (rule
+  id, severity, confidence, a file that really exists in the skill, line). No text that
+  came from the skill or the report survives.
+Exit codes: 0 scan finished (read `complete` and `recommendation`: 0 does NOT mean safe),
+1 error (sanitized message on stderr).
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+JAIL = os.path.join(HERE, "lib", "scan_jail.sh")
+with open(os.path.join(HERE, "pins.json"), encoding="utf-8") as _f:
+    PIN = json.load(_f)["skillspector"]
+
+SCAN_TIMEOUT = 300
+MAX_REPORT_BYTES = 20 * 1024 * 1024
+MAX_ISSUES = 500
+UNSHARE_FLAGS = ["--user", "--map-root-user", "--net", "--mount", "--pid", "--ipc", "--uts",
+                 "--fork", "--kill-child"]
+RULE_ID = re.compile(r"[A-Z]{1,4}[0-9]{1,3}")
+SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
+RECOMMENDATIONS = {"SAFE", "CAUTION", "DO_NOT_INSTALL"}
+
+# Runs inside the jail. argv: tcp4_port tcp6_port unix_path canary_path. Exit 0 only if
+# every escape attempt failed fast; any success (or a slow timeout) is a failure.
+PROBE = r"""
+import os, socket, sys
+p4, p6, unix_path, canary = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+def tcp(fam, host, port):
+    s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(2)
+    try:
+        s.connect((host, port)); return "connected"
+    except socket.timeout:
+        return "timeout"
+    except OSError:
+        return "blocked"
+    finally:
+        s.close()
+bad = []
+for fam, host, port in ((socket.AF_INET, "127.0.0.1", p4), (socket.AF_INET, "1.1.1.1", 443),
+                        (socket.AF_INET, "10.0.2.2", 22)) + (((socket.AF_INET6, "::1", p6),) if p6 else ()):
+    r = tcp(fam, host, port)
+    if r != "blocked":
+        bad.append(f"tcp {host} {r}")
+try:
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); u.settimeout(2); u.connect(unix_path)
+    bad.append("unix socket reachable")
+except OSError:
+    pass
+if os.path.exists(canary):
+    bad.append("host file visible")
+try:
+    open("/skill/.hdk-write-test", "w").close(); bad.append("skill writable")
+except OSError:
+    pass
+ifs = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else None
+if ifs not in (None, ["lo"]):
+    bad.append("interfaces " + ",".join(ifs))
+sys.exit(4 if bad else 0)
+"""
+
+
+class ScanError(Exception):
+    pass
+
+
+def default_binary() -> str:
+    base = os.environ.get("HDK_TOOLS") or os.path.join(os.path.expanduser("~"), ".local", "share", "hdk")
+    return os.path.join(base, "skillspector", ".venv", "bin", "skillspector")
+
+
+def sandbox_prefix(tool_dir: str, py_prefix: str, skill: str, work: str) -> list[str]:
+    system = platform.system()
+    if system == "Linux":
+        exe = shutil.which("unshare")
+        if exe and os.path.isfile(JAIL):
+            return [exe, *UNSHARE_FLAGS, "--", "/bin/sh", JAIL, tool_dir, py_prefix, skill, work, "--"]
+    if system == "Darwin":
+        raise ScanError("macOS scanning is not supported yet (sandbox profile untested); refusing to scan")
+    raise ScanError(f"no scanner jail available on {system}; refusing to scan")
+
+
+def _env() -> dict:
+    return {"PATH": "/usr/bin:/bin", "HOME": "/work", "TMPDIR": "/work", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+            "SKILLSPECTOR_LOG_LEVEL": "ERROR", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1"}
+
+
+def _run(argv: list[str], env: dict, timeout: int, cwd: str) -> int:
+    p = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        return p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ScanError("scan timed out") from None
+    finally:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+
+
+def check_sandbox(prefix: list[str], python: str, work: str) -> None:
+    """Opens host listeners and a canary, then requires the probe in the jail to reach none."""
+    probe_dir = tempfile.mkdtemp(prefix="hdk-probe-")
+    socks = []
+    try:
+        canary = os.path.join(probe_dir, "canary")
+        with open(canary, "w") as f:
+            f.write("x")
+        s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s4.bind(("127.0.0.1", 0)); s4.listen(1); socks.append(s4)
+        p6 = 0
+        try:
+            s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s6.bind(("::1", 0)); s6.listen(1); socks.append(s6); p6 = s6.getsockname()[1]
+        except OSError:
+            pass
+        unix_path = os.path.join(probe_dir, "s")
+        su = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        su.bind(unix_path); su.listen(1); socks.append(su)
+        rc = _run(prefix + [python, "-I", "-c", PROBE, str(s4.getsockname()[1]), str(p6), unix_path, canary],
+                  _env(), 60, work)
+        if rc != 0:
+            raise ScanError("scanner jail check failed; refusing to scan")
+    finally:
+        for s in socks:
+            s.close()
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def _reject_constant(name):
+    raise ValueError("non-finite number in report")
+
+
+def _real_file(skill_dir: str, rel) -> str | None:
+    """The reported file only if it is a real regular file inside the skill, else None."""
+    if not isinstance(rel, str) or not rel or len(rel) > 300 or "\0" in rel:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.@+/-]+", rel) or rel.startswith("/") or ".." in rel.split("/"):
+        return None
+    full = os.path.join(skill_dir, rel)
+    if os.path.islink(full) or not os.path.isfile(full):
+        return None
+    if os.path.commonpath([os.path.realpath(full), os.path.realpath(skill_dir)]) != os.path.realpath(skill_dir):
+        return None
+    return rel
+
+
+def _int(v, lo: int, hi: int):
+    return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
+
+
+def summarize(report: dict, skill_dir: str) -> dict:
+    """Validated structured fields only; everything else from the report is dropped."""
+    if not isinstance(report, dict):
+        raise ScanError("unexpected skillspector report")
+    risk = report.get("risk_assessment") if isinstance(report.get("risk_assessment"), dict) else {}
+    comp = report.get("analysis_completeness") if isinstance(report.get("analysis_completeness"), dict) else {}
+    raw_issues = report.get("issues") if isinstance(report.get("issues"), list) else []
+    if len(raw_issues) > MAX_ISSUES:
+        raise ScanError("too many issues in report")
+    issues = []
+    for it in raw_issues:
+        if not isinstance(it, dict):
+            continue
+        rid, sev, conf = it.get("id"), it.get("severity"), it.get("confidence")
+        loc = it.get("location") if isinstance(it.get("location"), dict) else {}
+        issues.append({
+            "rule_id": rid if isinstance(rid, str) and RULE_ID.fullmatch(rid) else "?",
+            "severity": sev if sev in SEVERITIES else "?",
+            "confidence": round(float(conf), 2) if isinstance(conf, (int, float)) and not isinstance(conf, bool)
+            and 0 <= conf <= 1 else None,
+            "file": _real_file(skill_dir, loc.get("file")),
+            "line": _int(loc.get("start_line"), 1, 10_000_000),
+        })
+    complete = report.get("execution_successful") is True and comp.get("is_complete") is True
+    rec = risk.get("recommendation")
+    return {
+        "tool": {"name": "skillspector", "tag": PIN["tag"], "commit": PIN["commit"], "mode": "static"},
+        "complete": complete,
+        "score": _int(risk.get("score"), 0, 100),
+        "recommendation": rec if rec in RECOMMENDATIONS else None,
+        "issues": sorted(issues, key=lambda i: (i["file"] or "", i["line"] or 0, i["rule_id"])),
+    }
+
+
+def scan(skill_dir: str, binary: str) -> dict:
+    if not os.path.isdir(skill_dir) or os.path.islink(skill_dir):
+        raise ScanError("skill folder not found")
+    if not os.path.isfile(os.path.join(skill_dir, "SKILL.md")):
+        raise ScanError("SKILL.md missing in skill folder")
+    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        raise ScanError("skillspector not installed (run scripts/install_skillspector.sh)")
+    skill_dir = os.path.realpath(skill_dir)
+    venv_bin = os.path.dirname(os.path.abspath(binary))
+    tool_dir = os.path.dirname(os.path.dirname(venv_bin))           # .../skillspector
+    python = os.path.join(venv_bin, "python")
+    real_py = os.path.realpath(python)
+    py_prefix = os.path.dirname(os.path.dirname(real_py)) if not real_py.startswith("/usr/") else "-"
+    work = tempfile.mkdtemp(prefix="hdk-scan-")
+    try:
+        os.chmod(work, 0o700)
+        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work)
+        check_sandbox(prefix, python, work)
+        rc = _run(prefix + [binary, "scan", "/skill", "--no-llm", "--format", "json",
+                            "--output", "/work/report.json"], _env(), SCAN_TIMEOUT, work)
+        out = os.path.join(work, "report.json")
+        # SkillSpector exits 1 for a high-risk result; any other code or no report is an error.
+        if rc not in (0, 1) or not os.path.isfile(out) or os.path.islink(out):
+            raise ScanError(f"skillspector failed (exit {rc})")
+        if os.path.getsize(out) > MAX_REPORT_BYTES:
+            raise ScanError("skillspector report too large")
+        try:
+            with open(out, encoding="utf-8") as f:
+                report = json.load(f, parse_constant=_reject_constant)
+        except (ValueError, UnicodeDecodeError):
+            raise ScanError("skillspector report is not valid JSON") from None
+        if report.get("multi_skill") if isinstance(report, dict) else True:
+            raise ScanError("unexpected skillspector report")
+        return summarize(report, skill_dir)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main(argv: list[str]) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Static SkillSpector scan in a jail (Linux).")
+    ap.add_argument("skill_dir")
+    ap.add_argument("--out")
+    ap.add_argument("--skillspector", default=default_binary())
+    a = ap.parse_args(argv)
+    try:
+        summary = scan(a.skill_dir, a.skillspector)
+        text = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
+        if a.out:
+            fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(text + "\n")
+        else:
+            print(text)
+    except ScanError as e:
+        print(f"scan-static: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"scan-static: {type(e).__name__}", file=sys.stderr)
+        return 1
+    except Exception as e:  # no traceback with skill-derived data
+        print(f"scan-static: unexpected {type(e).__name__}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
