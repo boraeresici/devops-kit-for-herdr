@@ -46,8 +46,11 @@ def main(argv: list) -> None:
     if not argv:
         sys.exit("jail_drop: no command")
     lo_up()
+    # RT1-07: NPROC counts processes of the host uid, so leave room for the runner's own;
+    # it bounds a fork bomb once capabilities are gone. Memory and disk exhaustion only fail the
+    # (ephemeral) CI job, which is fail-closed; see planning/THREAT_MODEL.md.
     for res, value in ((resource.RLIMIT_FSIZE, 1 << 30), (resource.RLIMIT_NOFILE, 4096),
-                       (resource.RLIMIT_CORE, 0)):
+                       (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, 2048)):
         resource.setrlimit(res, (value, value))
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0:
