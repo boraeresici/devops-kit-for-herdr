@@ -1,0 +1,225 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+"""Egress proxy for the LLM scan stage (S2.5, Fable review #1).
+
+The scanner runs in a jail with no network at all. Its only way out is a UNIX socket in
+/work, served by this proxy on the host, which:
+- accepts exactly one kind of request: POST to the provider's chat endpoint
+  (anthropic: /v1/messages, openrouter: /api/v1/chat/completions), with a JSON body,
+  Content-Length, no chunked encoding, bounded header and body sizes;
+- sends it only to the fixed provider host over HTTPS, with a fixed set of headers and
+  the real API key added here: the key never enters the jail (the scanner gets a dummy);
+- caps the number of requests and response sizes per scan.
+A compromised scanner can therefore only spend a bounded number of model calls on the
+scan key; it cannot reach any other host, the host loopback, or the key itself.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import threading
+import urllib.parse
+
+PROVIDERS = {
+    "anthropic": {"host": "api.anthropic.com", "path": "/v1/messages",
+                  "auth": lambda key: {"x-api-key": key},
+                  "pass": {"anthropic-version": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")}},
+    "openrouter": {"host": "openrouter.ai", "path": "/api/v1/chat/completions",
+                   "auth": lambda key: {"authorization": f"Bearer {key}"}, "pass": {}},
+}
+MAX_HEADER_BYTES = 16 * 1024
+MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+UPSTREAM_TIMEOUT = 180
+
+
+class LlmProxy:
+    def __init__(self, provider: str, key: str, unix_path: str, max_requests: int = 300,
+                 connect=None) -> None:
+        if provider not in PROVIDERS:
+            raise ValueError("unknown provider")
+        self.spec = PROVIDERS[provider]
+        self.key = key
+        self.max_requests = max_requests
+        self.count = 0
+        self.refused = 0
+        self._lock = threading.Lock()
+        self._connect = connect or self._https
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(unix_path)
+        os.chmod(unix_path, 0o600)
+        self.sock.listen(16)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+        self._thread.join(timeout=5)
+
+    # --- upstream ---------------------------------------------------------------------------
+    def _https(self, host: str) -> http.client.HTTPSConnection:
+        ctx = ssl.create_default_context()
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        if proxy:  # host-side egress proxy (e.g. a corporate one); never used inside the jail
+            p = urllib.parse.urlsplit(proxy)
+            conn = http.client.HTTPSConnection(p.hostname, p.port or (443 if p.scheme == "https" else 80),
+                                               timeout=UPSTREAM_TIMEOUT, context=ctx)
+            conn.set_tunnel(host, 443)
+            return conn
+        return http.client.HTTPSConnection(host, 443, timeout=UPSTREAM_TIMEOUT, context=ctx)
+
+    # --- serving ----------------------------------------------------------------------------
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _reply(conn, status: int, body: bytes = b"", ctype: str = "application/json") -> None:
+        reason = http.client.responses.get(status, "Error")
+        head = (f"HTTP/1.1 {status} {reason}\r\ncontent-type: {ctype}\r\ncontent-length: {len(body)}\r\n"
+                "connection: close\r\n\r\n").encode("ascii")
+        try:
+            conn.sendall(head + body)
+        except OSError:
+            pass
+
+    def _refuse(self, conn, status: int, why: str) -> None:
+        with self._lock:
+            self.refused += 1
+        self._reply(conn, status, json.dumps({"error": {"type": "hdk_proxy", "message": why}}).encode())
+
+    def _handle(self, conn) -> None:
+        try:
+            conn.settimeout(60)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+                if len(buf) > MAX_HEADER_BYTES:
+                    return self._refuse(conn, 431, "headers too large")
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            parts = lines[0].split(" ")
+            if len(parts) != 3 or parts[0] != "POST" or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
+                return self._refuse(conn, 405, "only POST")
+            if parts[1].split("?", 1)[0] != self.spec["path"]:
+                return self._refuse(conn, 403, "endpoint not allowed")
+            headers = {}
+            for ln in lines[1:]:
+                name, sep, value = ln.partition(":")
+                if not sep:
+                    return self._refuse(conn, 400, "bad header")
+                headers[name.strip().lower()] = value.strip()
+            if "transfer-encoding" in headers:
+                return self._refuse(conn, 400, "chunked bodies not accepted")
+            try:
+                length = int(headers.get("content-length", ""))
+            except ValueError:
+                return self._refuse(conn, 411, "content-length required")
+            if not 0 < length <= MAX_BODY_BYTES:
+                return self._refuse(conn, 413, "body too large")
+            body = rest
+            while len(body) < length:
+                chunk = conn.recv(min(65536, length - len(body)))
+                if not chunk:
+                    return
+                body += chunk
+            body = body[:length]
+            try:
+                if not isinstance(json.loads(body), dict):
+                    raise ValueError
+            except ValueError:
+                return self._refuse(conn, 400, "JSON object body required")
+            with self._lock:
+                if self.count >= self.max_requests:
+                    over = True
+                else:
+                    self.count += 1
+                    over = False
+            if over:
+                return self._refuse(conn, 429, "request budget for this scan used up")
+            out = {"content-type": "application/json", "content-length": str(length),
+                   "user-agent": "hdk-llm-proxy/1"}
+            for name, rx in self.spec["pass"].items():
+                if name in headers and rx.fullmatch(headers[name]):
+                    out[name] = headers[name]
+            out.update(self.spec["auth"](self.key))  # the real key is added only here
+            self._forward(conn, out, body)
+        except (OSError, UnicodeError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _forward(self, conn, headers: dict, body: bytes) -> None:
+        try:
+            up = self._connect(self.spec["host"])
+            up.request("POST", self.spec["path"], body=body, headers=headers)
+            resp = up.getresponse()
+            data = resp.read(MAX_RESPONSE_BYTES + 1)
+            ctype = resp.getheader("content-type", "application/json")
+            up.close()
+        except (OSError, http.client.HTTPException):
+            return self._refuse(conn, 502, "upstream unreachable")
+        if len(data) > MAX_RESPONSE_BYTES:
+            return self._refuse(conn, 502, "upstream response too large")
+        if not re.fullmatch(r"[A-Za-z0-9/.+;=\- ]{1,100}", ctype or ""):
+            ctype = "application/json"
+        self._reply(conn, resp.status if 100 <= resp.status <= 599 else 502, data, ctype)
+
+
+# Runs inside the jail: listens on 127.0.0.1:PORT in the jail's own (empty) network
+# namespace and relays each connection to the proxy's UNIX socket in /work.
+RELAY = r"""
+import fcntl, os, socket, struct, sys, threading
+port, path, ready = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+# A new network namespace starts with "lo" down; bring it up (root of the jail's own namespace).
+_s = socket.socket()
+_flags = struct.unpack("16sh", fcntl.ioctl(_s, 0x8913, struct.pack("16sh", b"lo", 0)))[1]   # SIOCGIFFLAGS
+fcntl.ioctl(_s, 0x8914, struct.pack("16sh", b"lo", _flags | 1))                              # SIOCSIFFLAGS, IFF_UP
+_s.close()
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port)); srv.listen(32)
+open(ready, "w").close()
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except OSError: pass
+    finally:
+        for s in (a, b):
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+def handle(c):
+    u = socket.socket(socket.AF_UNIX)
+    try: u.connect(path)
+    except OSError: c.close(); return
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    pipe(u, c)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+"""

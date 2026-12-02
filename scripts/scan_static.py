@@ -37,6 +37,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import llm_proxy  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAIL = os.path.join(HERE, "lib", "scan_jail.sh")
 with open(os.path.join(HERE, "pins.json"), encoding="utf-8") as _f:
@@ -51,12 +54,11 @@ RULE_ID = re.compile(r"[A-Z]{1,4}[0-9]{1,3}")
 SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
 RECOMMENDATIONS = {"SAFE", "CAUTION", "DO_NOT_INSTALL"}
 
-# Runs inside the jail. argv: tcp4_port tcp6_port unix_path canary_path mode. Exit 0 only if
-# every escape attempt failed fast; any success (or a slow timeout) is a failure. In "net"
-# mode (LLM stage) the network is meant to work, so only the filesystem checks apply.
+# Runs inside the jail. argv: tcp4_port tcp6_port unix_path canary_path abstract_name.
+# Exit 0 only if every escape attempt failed fast; any success (or a slow timeout) fails.
 PROBE = r"""
 import os, socket, sys
-p4, p6, unix_path, canary, mode = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+p4, p6, unix_path, canary, abstract = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 def tcp(fam, host, port):
     s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(2)
     try:
@@ -68,7 +70,7 @@ def tcp(fam, host, port):
     finally:
         s.close()
 bad = []
-for fam, host, port in () if mode == "net" else ((socket.AF_INET, "127.0.0.1", p4), (socket.AF_INET, "1.1.1.1", 443),
+for fam, host, port in ((socket.AF_INET, "127.0.0.1", p4), (socket.AF_INET, "1.1.1.1", 443),
                         (socket.AF_INET, "10.0.2.2", 22)) + (((socket.AF_INET6, "::1", p6),) if p6 else ()):
     r = tcp(fam, host, port)
     if r != "blocked":
@@ -78,6 +80,11 @@ try:
     bad.append("unix socket reachable")
 except OSError:
     pass
+try:
+    a = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); a.settimeout(2); a.connect("\0" + abstract)
+    bad.append("abstract socket reachable")
+except OSError:
+    pass
 if os.path.exists(canary):
     bad.append("host file visible")
 try:
@@ -85,7 +92,7 @@ try:
 except OSError:
     pass
 ifs = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else None
-if mode != "net" and ifs not in (None, ["lo"]):
+if ifs not in (None, ["lo"]):
     bad.append("interfaces " + ",".join(ifs))
 sys.exit(4 if bad else 0)
 """
@@ -100,13 +107,12 @@ def default_binary() -> str:
     return os.path.join(base, "skillspector", ".venv", "bin", "skillspector")
 
 
-def sandbox_prefix(tool_dir: str, py_prefix: str, skill: str, work: str, net: bool = False) -> list[str]:
+def sandbox_prefix(tool_dir: str, py_prefix: str, skill: str, work: str) -> list[str]:
     system = platform.system()
     if system == "Linux":
         exe = shutil.which("unshare")
         if exe and os.path.isfile(JAIL):
-            flags = [f for f in UNSHARE_FLAGS if not (net and f == "--net")]
-            return [exe, *flags, "--", "/bin/sh", JAIL, tool_dir, py_prefix, skill, work, "--"]
+            return [exe, *UNSHARE_FLAGS, "--", "/bin/sh", JAIL, tool_dir, py_prefix, skill, work, "--"]
     if system == "Darwin":
         raise ScanError("macOS scanning is not supported yet (sandbox profile untested); refusing to scan")
     raise ScanError(f"no scanner jail available on {system}; refusing to scan")
@@ -120,39 +126,34 @@ def _env(extra: dict | None = None) -> dict:
     return env
 
 
-# LLM stage only (D9: CI secret, dedicated low-limit key). Exactly these variables are
-# passed into the jail, nothing else from the caller's environment.
-LLM_PROVIDERS = {
-    "anthropic": {"SKILLSPECTOR_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "ANTHROPIC_API_KEY"},
-    "openrouter": {"SKILLSPECTOR_PROVIDER": "openai_compatible", "SKILLSPECTOR_COMPAT_API_KEY": "OPENROUTER_API_KEY",
-                   "SKILLSPECTOR_COMPAT_BASE_URL": None},
-}
-OPENROUTER_URL = "https://openrouter.ai/api/v1"
+# LLM stage only (D9: CI secret, dedicated low-limit key). The key stays on the host in
+# llm_proxy; the jail gets a dummy key and a base URL pointing at the in-jail relay.
+LLM_KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+RELAY_PORT = 8787
+DUMMY_KEY = "hdk-proxy-placeholder-key-not-a-secret"
 
 
-def llm_env(provider: str, source: dict | None = None) -> dict:
-    """The jail environment for the LLM stage, built from named variables of `source`."""
+def llm_setup(provider: str, source: dict | None = None) -> tuple[dict, str]:
+    """(environment for the jail, real API key for the host proxy). Only named variables of
+    `source` are read; nothing else from the caller's environment reaches the jail."""
     source = os.environ if source is None else source
-    spec = LLM_PROVIDERS.get(provider)
-    if spec is None:
+    if provider not in LLM_KEY_VARS:
         raise ScanError("unknown LLM provider (anthropic | openrouter)")
-    env = {"HDK_JAIL_NET": "1", "SKILLSPECTOR_PROVIDER": spec["SKILLSPECTOR_PROVIDER"]}
-    for name, src in spec.items():
-        if name == "SKILLSPECTOR_PROVIDER":
-            continue
-        if name == "SKILLSPECTOR_COMPAT_BASE_URL":
-            env[name] = OPENROUTER_URL
-            continue
-        value = source.get(src) or ""
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]{20,300}", value):
-            raise ScanError(f"LLM stage needs {src} (missing or malformed)")
-        env[name] = value
+    key = source.get(LLM_KEY_VARS[provider]) or ""
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{20,300}", key):
+        raise ScanError(f"LLM stage needs {LLM_KEY_VARS[provider]} (missing or malformed)")
+    base = f"http://127.0.0.1:{RELAY_PORT}"
+    if provider == "anthropic":
+        env = {"SKILLSPECTOR_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": DUMMY_KEY, "ANTHROPIC_BASE_URL": base}
+    else:
+        env = {"SKILLSPECTOR_PROVIDER": "openai_compatible", "SKILLSPECTOR_COMPAT_API_KEY": DUMMY_KEY,
+               "SKILLSPECTOR_COMPAT_BASE_URL": base + "/api/v1"}
     model = source.get("HDK_LLM_MODEL")
     if model:
         if not re.fullmatch(r"[A-Za-z0-9_./:-]{1,100}", model):
             raise ScanError("HDK_LLM_MODEL is malformed")
         env["SKILLSPECTOR_MODEL"] = model
-    return env
+    return env, key
 
 
 def _run(argv: list[str], env: dict, timeout: int, cwd: str) -> int:
@@ -171,7 +172,7 @@ def _run(argv: list[str], env: dict, timeout: int, cwd: str) -> int:
             p.wait()
 
 
-def check_sandbox(prefix: list[str], python: str, work: str, net: bool = False) -> None:
+def check_sandbox(prefix: list[str], python: str, work: str) -> None:
     """Opens host listeners and a canary, then requires the probe in the jail to reach none."""
     probe_dir = tempfile.mkdtemp(prefix="hdk-probe-")
     socks = []
@@ -190,8 +191,11 @@ def check_sandbox(prefix: list[str], python: str, work: str, net: bool = False) 
         unix_path = os.path.join(probe_dir, "s")
         su = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         su.bind(unix_path); su.listen(1); socks.append(su)
+        abstract = "hdk-probe-" + os.urandom(8).hex()
+        sa = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sa.bind("\0" + abstract); sa.listen(1); socks.append(sa)
         rc = _run(prefix + [python, "-I", "-c", PROBE, str(s4.getsockname()[1]), str(p6), unix_path, canary,
-                            "net" if net else "offline"], _env({"HDK_JAIL_NET": "1"} if net else None), 60, work)
+                            abstract], _env(), 60, work)
         if rc != 0:
             raise ScanError("scanner jail check failed; refusing to scan")
     finally:
@@ -222,16 +226,31 @@ def _int(v, lo: int, hi: int):
     return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
 
 
+LLM_ANALYZERS = ("mcp_tool_poisoning", "semantic_developer_intent", "semantic_quality_policy",
+                 "semantic_security_discovery", "meta_analyzer")
+
+
 def llm_complete(report: dict) -> bool:
-    """True only if the LLM analysis really ran: requested, provider available, no lost calls,
-    and every semantic analyzer completed (or had nothing to do)."""
+    """True only if the LLM analysis really ran: requested, provider available, not degraded,
+    at least one LLM call and every call succeeded, and each LLM analyzer completed (or had
+    nothing to do; meta_analyzer may be skipped when there was nothing to filter)."""
     meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
     comp = report.get("analysis_completeness") if isinstance(report.get("analysis_completeness"), dict) else {}
     statuses = comp.get("analyzer_statuses") if isinstance(comp.get("analyzer_statuses"), list) else []
-    semantic = [a for a in statuses if isinstance(a, dict) and str(a.get("analyzer_id", "")).startswith("semantic_")]
-    return (meta.get("llm_requested") is True and meta.get("llm_available") is True
-            and meta.get("llm_degraded") in (None, False) and bool(semantic)
-            and all(a.get("status") in ("completed", "not_applicable") for a in semantic))
+    by_id = {a.get("analyzer_id"): a.get("status") for a in statuses if isinstance(a, dict)}
+    attempted, succeeded = meta.get("llm_calls_attempted"), meta.get("llm_calls_succeeded")
+    if not (_int(attempted, 1, 10**6) is not None and succeeded == attempted):
+        return False
+    if not (meta.get("llm_requested") is True and meta.get("llm_available") is True
+            and meta.get("llm_degraded") is False):
+        return False
+    for aid in LLM_ANALYZERS:
+        status = by_id.get(aid)
+        if aid == "meta_analyzer" and status is None:
+            continue
+        if status not in ("completed", "not_applicable"):
+            return False
+    return any(by_id.get(a) == "completed" for a in LLM_ANALYZERS)
 
 
 def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
@@ -271,16 +290,29 @@ def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
 
 
 def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], probe_python: str,
-               timeout: int = SCAN_TIMEOUT, extra_env: dict | None = None) -> tuple[int, bytes | None]:
+               timeout: int = SCAN_TIMEOUT, extra_env: dict | None = None,
+               proxy: tuple[str, str] | None = None, stats: dict | None = None) -> tuple[int, bytes | None]:
     """Runs cmd in the jail (skill at /skill, writable /work) after the jail check passes.
     Returns the exit code and the bytes of /work/report.json (None if absent), size-capped."""
     work = tempfile.mkdtemp(prefix="hdk-scan-")
     try:
         os.chmod(work, 0o700)
-        net = bool(extra_env and extra_env.get("HDK_JAIL_NET") == "1")
-        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work, net=net)
-        check_sandbox(prefix, probe_python, work, net=net)
-        rc = _run(prefix + cmd, _env(extra_env), timeout, work)
+        prefix = sandbox_prefix(tool_dir, py_prefix, skill_dir, work)
+        check_sandbox(prefix, probe_python, work)
+        if proxy is None:
+            rc = _run(prefix + cmd, _env(extra_env), timeout, work)
+        else:
+            # LLM stage: host proxy on /work/llm.sock, relay inside the jail on 127.0.0.1.
+            with open(os.path.join(work, "relay.py"), "w") as f:
+                f.write(llm_proxy.RELAY)
+            wrapped = ["/bin/sh", "-c",
+                       '"$0" -I /work/relay.py "$1" /work/llm.sock /work/.relay-ready & i=0; '
+                       'while [ ! -e /work/.relay-ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; '
+                       'shift 1; exec "$@"', probe_python, str(RELAY_PORT), *cmd]
+            with llm_proxy.LlmProxy(proxy[0], proxy[1], os.path.join(work, "llm.sock")) as px:
+                rc = _run(prefix + wrapped, _env(extra_env), timeout, work)
+                if stats is not None:
+                    stats.update(requests=px.count, refused=px.refused)
         out = os.path.join(work, "report.json")
         if not os.path.isfile(out) or os.path.islink(out):
             return rc, None
@@ -310,7 +342,7 @@ def check_skill_dir(skill_dir: str) -> str:
 def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: dict | None = None) -> dict:
     """Static scan, or with llm_provider the full SkillSpector scan including the LLM analyzers."""
     skill_dir = check_skill_dir(skill_dir)
-    extra = llm_env(llm_provider, environ) if llm_provider else None
+    extra, key = llm_setup(llm_provider, environ) if llm_provider else (None, None)
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
         raise ScanError("skillspector not installed (run scripts/install_skillspector.sh)")
     venv_bin = os.path.dirname(os.path.abspath(binary))
@@ -321,8 +353,10 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
     cmd = [binary, "scan", "/skill", "--format", "json", "--output", "/work/report.json"]
     if not llm_provider:
         cmd.insert(3, "--no-llm")
+    stats: dict = {}
     rc, data = run_jailed(tool_dir, py_prefix, skill_dir, cmd, python,
-                          timeout=SCAN_TIMEOUT * (3 if llm_provider else 1), extra_env=extra)
+                          timeout=SCAN_TIMEOUT * (3 if llm_provider else 1), extra_env=extra,
+                          proxy=(llm_provider, key) if llm_provider else None, stats=stats)
     # SkillSpector exits 1 for a high-risk result. With the LLM stage it exits 2 when the LLM
     # part degraded but still writes a report; the report (fresh work folder, this run only)
     # then decides, and llm_complete() marks the stage incomplete. No report is always an error.
@@ -332,7 +366,10 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
     report = load_report(data)
     if not isinstance(report, dict) or report.get("multi_skill"):
         raise ScanError("unexpected skillspector report")
-    return summarize(report, skill_dir, llm=bool(llm_provider))
+    summary = summarize(report, skill_dir, llm=bool(llm_provider))
+    if llm_provider:
+        summary["llm_requests"] = {"sent": stats.get("requests", 0), "refused": stats.get("refused", 0)}
+    return summary
 
 
 def main(argv: list[str]) -> int:

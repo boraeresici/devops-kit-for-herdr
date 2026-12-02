@@ -8,7 +8,8 @@ Stages (all in the scanner jail from scan_static.py, all offline):
   skillspector  static SkillSpector (scan_static.scan)
   skillshare    `skillshare audit` (pinned CLI)
   llm           SkillSpector with its LLM analyzers, only when HDK_LLM_PROVIDER is set
-                (anthropic | openrouter; CI secret, D9). Same jail, but with network.
+                (anthropic | openrouter; CI secret, D9). Same offline jail; model calls go
+                through scripts/lib/llm_proxy.py on the host, which holds the key.
 Not yet: semgrep. Stages that did not run are listed as "not_run" for the policy (S2.4).
 
 The result is keyed by the skill's sha256-tree-v1 content hash plus the tool pins, and
@@ -144,7 +145,7 @@ def run(skill_dir: str, *, skillspector: str, skillshare: str, cache_dir: str | 
         "stages": stages,
         "cached": False,
     }
-    if path:
+    if path and result["complete"] and all(st.get("complete") is not False for st in stages.values()):
         os.makedirs(cache_dir, mode=0o700, exist_ok=True)
         tmp = path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)

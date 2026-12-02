@@ -219,103 +219,232 @@ if __name__ == "__main__":
 
 
 KEY = "sk-ant-test-" + "a" * 40
-LLM_META = {"llm_requested": True, "llm_available": True, "llm_degraded": False}
-LLM_STATUSES = [{"analyzer_id": "semantic_security_discovery", "status": "completed"},
-                {"analyzer_id": "semantic_developer_intent", "status": "not_applicable"},
-                {"analyzer_id": "static_yara", "status": "completed"}]
+LLM_META = {"llm_requested": True, "llm_available": True, "llm_degraded": False,
+            "llm_calls_attempted": 5, "llm_calls_succeeded": 5}
+LLM_STATUSES = [{"analyzer_id": a, "status": "completed"} for a in ss.LLM_ANALYZERS] + \
+               [{"analyzer_id": "static_yara", "status": "completed"}]
+LLM_REPORT = dict(REPORT, metadata=LLM_META,
+                  analysis_completeness={"is_complete": True, "analyzer_statuses": LLM_STATUSES})
 
 
 class TestLlmStage(Base):
-    def test_llm_env_passes_only_named_variables(self):
-        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "x" * 40, "GITHUB_TOKEN": "y" * 40,
-               "HDK_LLM_MODEL": "claude-sonnet-5-5"}
-        env = ss.llm_env("anthropic", src)
-        self.assertEqual(set(env), {"HDK_JAIL_NET", "SKILLSPECTOR_PROVIDER", "ANTHROPIC_API_KEY", "SKILLSPECTOR_MODEL"})
-        self.assertEqual(env["SKILLSPECTOR_PROVIDER"], "anthropic")
-        o = ss.llm_env("openrouter", {"OPENROUTER_API_KEY": KEY})
-        self.assertEqual(o["SKILLSPECTOR_PROVIDER"], "openai_compatible")
-        self.assertEqual(o["SKILLSPECTOR_COMPAT_BASE_URL"], ss.OPENROUTER_URL)
+    def test_llm_setup_keeps_key_out_of_jail_env(self):
+        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "x" * 40, "HDK_LLM_MODEL": "claude-sonnet-5-5"}
+        env, key = ss.llm_setup("anthropic", src)
+        self.assertEqual(key, KEY)
+        self.assertNotIn(KEY, json.dumps(env))
+        self.assertEqual(env["ANTHROPIC_API_KEY"], ss.DUMMY_KEY)
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], f"http://127.0.0.1:{ss.RELAY_PORT}")
+        self.assertEqual(set(env), {"SKILLSPECTOR_PROVIDER", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
+                                    "SKILLSPECTOR_MODEL"})
+        o, k = ss.llm_setup("openrouter", {"OPENROUTER_API_KEY": KEY})
+        self.assertEqual((o["SKILLSPECTOR_PROVIDER"], o["SKILLSPECTOR_COMPAT_API_KEY"], k),
+                         ("openai_compatible", ss.DUMMY_KEY, KEY))
 
-    def test_llm_env_rejects_missing_or_odd_values(self):
+    def test_llm_setup_rejects_missing_or_odd_values(self):
         for provider, src in (("anthropic", {}), ("anthropic", {"ANTHROPIC_API_KEY": "short"}),
                               ("anthropic", {"ANTHROPIC_API_KEY": KEY + "\nX=1"}),
                               ("anthropic", {"ANTHROPIC_API_KEY": KEY, "HDK_LLM_MODEL": "a b"}),
                               ("openai", {"OPENAI_API_KEY": KEY})):
             with self.assertRaises(ss.ScanError):
-                ss.llm_env(provider, src)
+                ss.llm_setup(provider, src)
 
     def test_llm_complete_requires_real_llm_run(self):
-        good = dict(REPORT, metadata=LLM_META,
-                    analysis_completeness={"is_complete": True, "analyzer_statuses": LLM_STATUSES})
-        self.assertTrue(ss.summarize(good, self.skill, llm=True)["complete"])
-        self.assertEqual(ss.summarize(good, self.skill, llm=True)["tool"]["mode"], "llm")
-        bad_cases = [
-            dict(LLM_META, llm_available=False), dict(LLM_META, llm_requested=False),
-            dict(LLM_META, llm_degraded=True),
-        ]
-        for meta in bad_cases:
-            r = dict(good, metadata=meta)
-            self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"], meta)
-        for statuses in ([{"analyzer_id": "semantic_security_discovery", "status": "disabled"}],
-                         [{"analyzer_id": "semantic_security_discovery", "status": "failed"}],
-                         [{"analyzer_id": "static_yara", "status": "completed"}]):  # no semantic analyzer at all
-            r = dict(good, analysis_completeness={"is_complete": True, "analyzer_statuses": statuses})
-            self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"], statuses)
-        # the static scan of the same report stays complete
-        self.assertTrue(ss.summarize(dict(good, metadata={}), self.skill)["complete"])
+        self.assertTrue(ss.summarize(LLM_REPORT, self.skill, llm=True)["complete"])
+        self.assertEqual(ss.summarize(LLM_REPORT, self.skill, llm=True)["tool"]["mode"], "llm")
+        for meta in (dict(LLM_META, llm_available=False), dict(LLM_META, llm_requested=False),
+                     dict(LLM_META, llm_degraded=True), {k: v for k, v in LLM_META.items() if k != "llm_degraded"},
+                     dict(LLM_META, llm_calls_attempted=0, llm_calls_succeeded=0),
+                     dict(LLM_META, llm_calls_succeeded=4)):
+            self.assertFalse(ss.summarize(dict(LLM_REPORT, metadata=meta), self.skill, llm=True)["complete"], meta)
+        for broken in ("mcp_tool_poisoning", "semantic_security_discovery", "meta_analyzer"):
+            st = [dict(a, status="failed") if a["analyzer_id"] == broken else a for a in LLM_STATUSES]
+            r = dict(LLM_REPORT, analysis_completeness={"is_complete": True, "analyzer_statuses": st})
+            self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"], broken)
+        only_na = [{"analyzer_id": a, "status": "not_applicable"} for a in ss.LLM_ANALYZERS]
+        r = dict(LLM_REPORT, analysis_completeness={"is_complete": True, "analyzer_statuses": only_na})
+        self.assertFalse(ss.summarize(r, self.skill, llm=True)["complete"])
 
-    def test_scan_with_llm_drops_no_llm_flag_and_passes_key_only(self):
-        envdump = os.path.join(self.d, "env.txt")
-        argdump = os.path.join(self.d, "args.txt")
-        rp = os.path.join(self.d, "report.json")
-        with open(rp, "w") as f:
-            json.dump(dict(REPORT, metadata=LLM_META,
-                           analysis_completeness={"is_complete": True, "analyzer_statuses": LLM_STATUSES}), f)
-        self._script("skillspector", f'env > "{envdump}"\necho "$@" > "{argdump}"\ncp "{rp}" ./report.json\nexit 0\n')
-        src = {"ANTHROPIC_API_KEY": KEY, "AWS_SECRET_ACCESS_KEY": "z" * 40}
-        with mock.patch.object(ss, "sandbox_prefix", return_value=[]) as sp:
-            s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ=src)
-        self.assertTrue(sp.call_args.kwargs["net"])
+    def run_llm_scan(self, report, rc):
+        calls = {}
+
+        def fake_run_jailed(tool_dir, py_prefix, skill_dir, cmd, probe_python, timeout=0, extra_env=None,
+                            proxy=None, stats=None):
+            calls.update(cmd=cmd, env=extra_env, proxy=proxy)
+            if stats is not None:
+                stats.update(requests=7, refused=1)
+            return rc, None if report is None else json.dumps(report).encode()
+        with mock.patch.object(ss, "run_jailed", side_effect=fake_run_jailed):
+            s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
+        return s, calls
+
+    def test_scan_with_llm_routes_key_to_proxy_only(self):
+        s, calls = self.run_llm_scan(LLM_REPORT, 0)
+        self.assertNotIn("--no-llm", calls["cmd"])
+        self.assertEqual(calls["proxy"], ("anthropic", KEY))
+        self.assertNotIn(KEY, json.dumps(calls["env"]))
         self.assertTrue(s["complete"])
-        self.assertNotIn("--no-llm", open(argdump).read())
-        env = open(envdump).read()
-        self.assertIn("ANTHROPIC_API_KEY=" + KEY, env)
-        self.assertNotIn("AWS_SECRET", env)
+        self.assertEqual(s["llm_requests"], {"sent": 7, "refused": 1})
         self.assertNotIn(KEY, json.dumps(s))
+
+    def test_exit_2_with_report_is_incomplete_in_llm_mode(self):
+        degraded = dict(LLM_REPORT, metadata=dict(LLM_META, llm_available=False, llm_degraded=True,
+                                                   llm_calls_succeeded=0))
+        s, _ = self.run_llm_scan(degraded, 2)
+        self.assertFalse(s["complete"])
+        with self.assertRaisesRegex(ss.ScanError, "exit 2"):
+            self.run_llm_scan(None, 2)
+        self.fake_scanner(degraded, 2)
+        with self.assertRaisesRegex(ss.ScanError, "exit 2"):
+            ss.scan(self.skill, self.scanner)  # static mode: exit 2 stays an error
+
+
+class FakeUpstream:
+    """Stands in for http.client.HTTPSConnection in proxy tests."""
+    seen = []
+
+    def __init__(self, host):
+        self.host = host
+
+    def request(self, method, path, body=None, headers=None):
+        FakeUpstream.seen.append({"host": self.host, "method": method, "path": path, "body": body,
+                                  "headers": dict(headers)})
+
+    def getresponse(self):
+        class R:
+            status = 200
+
+            def read(self, n):
+                return b'{"ok":true}'
+
+            def getheader(self, name, default=None):
+                return "application/json"
+        return R()
+
+    def close(self):
+        pass
+
+
+class TestLlmProxy(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="hdk-px-")
+        self.sock = os.path.join(self.d, "llm.sock")
+        FakeUpstream.seen = []
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def send(self, raw: bytes) -> bytes:
+        import socket
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(10)
+        c.connect(self.sock)
+        c.sendall(raw)
+        out = b""
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            out += d
+        c.close()
+        return out
+
+    @staticmethod
+    def req(path="/v1/messages", method="POST", body=b'{"model":"m"}', extra=""):
+        return (f"{method} {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nx-api-key: {ss.DUMMY_KEY}\r\n"
+                f"authorization: Bearer stolen\r\nanthropic-version: 2023-06-01\r\nx-evil: 1\r\n{extra}"
+                f"content-length: {len(body)}\r\n\r\n").encode() + body
+
+    def test_forwards_only_the_allowed_call_with_the_real_key(self):
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, connect=FakeUpstream) as px:
+            out = self.send(self.req())
+            self.assertTrue(out.startswith(b"HTTP/1.1 200"), out[:40])
+            self.assertEqual(px.count, 1)
+        up = FakeUpstream.seen[0]
+        self.assertEqual((up["host"], up["method"], up["path"]), ("api.anthropic.com", "POST", "/v1/messages"))
+        self.assertEqual(up["headers"]["x-api-key"], KEY)
+        self.assertEqual(up["headers"]["anthropic-version"], "2023-06-01")
+        self.assertNotIn("authorization", up["headers"])
+        self.assertNotIn("x-evil", up["headers"])
+
+    def test_refuses_everything_else(self):
+        cases = [(self.req(path="/v1/models"), b"403"), (self.req(path="/v1/messages/../admin"), b"403"),
+                 (self.req(method="GET"), b"405"), (self.req(extra="transfer-encoding: chunked\r\n"), b"400"),
+                 (self.req(body=b"[1,2]"), b"400"), (self.req(body=b"x" * 10), b"400"),
+                 (b"POST /v1/messages HTTP/1.1\r\n\r\n", b"411")]
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, connect=FakeUpstream) as px:
+            for raw, code in cases:
+                self.assertIn(b" " + code + b" ", self.send(raw).split(b"\r\n")[0], raw[:40])
+            self.assertEqual(px.count, 0)
+        self.assertEqual(FakeUpstream.seen, [])
+
+    def test_request_budget(self):
+        with ss.llm_proxy.LlmProxy("anthropic", KEY, self.sock, max_requests=2, connect=FakeUpstream) as px:
+            codes = [self.send(self.req()).split(b" ")[1] for _ in range(3)]
+            self.assertEqual(codes, [b"200", b"200", b"429"])
+            self.assertEqual((px.count, px.refused), (2, 1))
+
+    def test_openrouter_endpoint_and_bearer(self):
+        with ss.llm_proxy.LlmProxy("openrouter", KEY, self.sock, connect=FakeUpstream):
+            self.send(self.req(path="/api/v1/chat/completions"))
+        up = FakeUpstream.seen[0]
+        self.assertEqual((up["host"], up["path"]), ("openrouter.ai", "/api/v1/chat/completions"))
+        self.assertEqual(up["headers"]["authorization"], "Bearer " + KEY)
+        self.assertNotIn("x-api-key", up["headers"])
 
 
 @unittest.skipUnless(_jail_works(), "needs Linux with unprivileged user namespaces")
-class TestLinuxJailNetMode(unittest.TestCase):
-    """LLM mode keeps the network but the filesystem must stay closed."""
+class TestLinuxJailLlmRelay(Base):
+    """Real jail, fake scanner: the only way out is the relay to the host proxy."""
 
-    def test_net_mode_probe_passes_in_real_jail(self):
-        work = tempfile.mkdtemp(prefix="hdk-netjail-")
-        skill = tempfile.mkdtemp(prefix="hdk-netskill-")
+    def setUp(self):
+        super().setUp()
+        self.p.stop()
+        self.p = mock.patch.object(ss, "sandbox_prefix", wraps=ss.sandbox_prefix)
+        self.p.start()
+        os.remove(os.path.join(self.bin, "python"))
+        os.symlink(sys.executable, os.path.join(self.bin, "python"))
+
+    def test_relay_reaches_proxy_and_nothing_else(self):
+        import socket
+        host = socket.socket()
+        host.bind(("127.0.0.1", 0))
+        host.listen(1)
+        port = host.getsockname()[1]
+        rp = os.path.join(self.d, "report.json")
+        with open(rp, "w") as f:
+            json.dump(LLM_REPORT, f)
+        script = os.path.join(self.bin, "llmtest.py")
+        with open(script, "w") as f:
+            f.write(f"""import json, os, socket, urllib.request
+out = {{}}
+req = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", data=b'{{"model":"m"}}',
+                             headers={{"x-api-key": os.environ["ANTHROPIC_API_KEY"], "content-type": "application/json"}})
+out["proxy"] = urllib.request.urlopen(req, timeout=10).read().decode()
+try:
+    socket.create_connection(("127.0.0.1", {port}), 2); out["host"] = "REACHED"
+except OSError:
+    out["host"] = "blocked"
+out["key_seen"] = os.environ["ANTHROPIC_API_KEY"]
+rep = json.load(open({rp!r}))
+rep["probe"] = out
+json.dump(rep, open("/work/report.json", "w"))
+""")
+        self._script("skillspector", f'exec "{self.bin}/python" "{script}"\n')
+        captured = {}
+        real_summarize = ss.summarize
+
+        def spy(report, skill_dir, llm=False):
+            captured.update(report.get("probe", {}))
+            return real_summarize(report, skill_dir, llm)
         try:
-            prefix = ss.sandbox_prefix("/usr", "-", skill, work, net=True)
-            self.assertNotIn("--net", prefix)
-            ss.check_sandbox(prefix, sys.executable, work, net=True)
+            with mock.patch.object(ss.llm_proxy.LlmProxy, "_https", lambda self, h: FakeUpstream(h)), \
+                    mock.patch.object(ss, "summarize", side_effect=spy):
+                s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
         finally:
-            shutil.rmtree(work, ignore_errors=True)
-            shutil.rmtree(skill, ignore_errors=True)
-
-    def test_net_mode_still_detects_open_filesystem(self):
-        weak = ["unshare", "--user", "--map-root-user", "--"]  # network open AND no mount jail
-        with self.assertRaisesRegex(ss.ScanError, "jail check failed"):
-            ss.check_sandbox(weak, sys.executable, tempfile.gettempdir(), net=True)
-
-
-class TestLlmExitCodes(Base):
-    def test_exit_2_with_report_is_incomplete_not_error_in_llm_mode(self):
-        degraded = dict(REPORT, metadata=dict(LLM_META, llm_available=False, llm_degraded=True),
-                        analysis_completeness={"is_complete": True, "analyzer_statuses": [
-                            {"analyzer_id": "semantic_security_discovery", "status": "failed"}]})
-        self.fake_scanner(degraded, 2)
-        s = ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
-        self.assertFalse(s["complete"])
-        # without the LLM stage, exit 2 stays an error; and no report is always an error
-        with self.assertRaisesRegex(ss.ScanError, "exit 2"):
-            ss.scan(self.skill, self.scanner)
-        self.fake_scanner(degraded, 2, write=False)
-        with self.assertRaisesRegex(ss.ScanError, "exit 2"):
-            ss.scan(self.skill, self.scanner, llm_provider="anthropic", environ={"ANTHROPIC_API_KEY": KEY})
+            host.close()
+        self.assertEqual(captured.get("proxy"), '{"ok":true}')
+        self.assertEqual(captured.get("host"), "blocked")
+        self.assertEqual(captured.get("key_seen"), ss.DUMMY_KEY)
+        self.assertEqual(FakeUpstream.seen[-1]["headers"]["x-api-key"], KEY)
+        self.assertEqual(s["llm_requests"]["sent"], 1)
