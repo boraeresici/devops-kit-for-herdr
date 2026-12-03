@@ -383,7 +383,9 @@ def run_jailed(tool_dir: str, py_prefix: str, skill_dir: str, cmd: list[str], pr
                                     model=(extra_env or {}).get("SKILLSPECTOR_MODEL", "")) as px:
                 rc = _run(prefix + wrapped, _env(extra_env), timeout, work)
                 if stats is not None:
-                    stats.update(requests=px.count, succeeded=px.succeeded, refused=px.refused)
+                    stats.update(requests=px.count, succeeded=px.succeeded, refused=px.refused,
+                                 refusals=dict(px.refusals), statuses=dict(px.statuses),
+                                 error_types=dict(px.error_types), unexpected_fields=sorted(px.unexpected_fields))
         out = os.path.join(work, "report.json")
         if not os.path.isfile(out) or os.path.islink(out):
             return rc, None
@@ -469,7 +471,10 @@ def scan(skill_dir: str, binary: str, llm_provider: str | None = None, environ: 
         summary["tool"]["provider"] = llm_provider
         summary["tool"]["model"] = extra["SKILLSPECTOR_MODEL"]
         sent, succeeded = stats.get("requests", 0), stats.get("succeeded", 0)
-        summary["llm_requests"] = {"sent": sent, "succeeded": succeeded, "refused": stats.get("refused", 0)}
+        summary["llm_requests"] = {"sent": sent, "succeeded": succeeded, "refused": stats.get("refused", 0),
+                                   "refusals": stats.get("refusals", {}), "statuses": stats.get("statuses", {}),
+                                   "error_types": stats.get("error_types", {}),
+                                   "unexpected_fields": stats.get("unexpected_fields", [])}
         meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
         ok = meta.get("llm_calls_succeeded")
         # The report must not claim more successful calls than the provider actually answered

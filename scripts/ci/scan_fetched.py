@@ -111,6 +111,25 @@ def skills(out: str) -> list[tuple[int, str, str]]:
     return result
 
 
+def llm_diagnostics(scan_out: str) -> str:
+    """One public line per skill: stage completeness and LLM request counts. Counts, HTTP
+    statuses and fixed error-type names only, no finding or skill text."""
+    try:
+        with open(scan_out, encoding="utf-8") as f:
+            stages = json.load(f).get("stages", {})
+    except (OSError, ValueError, AttributeError):
+        return "no scan result"
+    parts = [f"{n}={'complete' if (stages.get(n) or {}).get('complete') is True else 'incomplete'}"
+             for n in ("skillspector", "skillshare", "llm")]
+    req = (stages.get("llm") or {}).get("llm_requests")
+    if isinstance(req, dict):
+        safe = lambda d: {str(k)[:40]: v for k, v in d.items() if isinstance(v, int)} if isinstance(d, dict) else {}
+        parts.append(f"llm sent={req.get('sent')} ok_2xx={req.get('succeeded')} refused={req.get('refused')} "
+                     f"statuses={safe(req.get('statuses'))} error_types={safe(req.get('error_types'))} "
+                     f"refusals={safe(req.get('refusals'))} unexpected_fields={req.get('unexpected_fields', [])[:20]}")
+    return " ".join(parts)
+
+
 def declared_prod_write(sources: str, source_id: str) -> str:
     """"false" only if sources.yaml says prod_write: false for this source; anything else
     (missing field, missing file, unreadable) counts as production write (RT1-02)."""
@@ -153,6 +172,7 @@ def main(argv: list[str]) -> int:
             scan_out = os.path.join(a.out, f"scan-{i}.json")
             if a.mode == "scan":
                 run([os.path.join(SCRIPTS, "scan.py"), skill, "--no-cache", "--out", scan_out])
+                print(f"scan-fetched: skill {i} ({path}): {llm_diagnostics(scan_out)}")
             else:
                 if not (a.source_id and ID.fullmatch(a.source_id)):
                     raise Fail("--source-id required")

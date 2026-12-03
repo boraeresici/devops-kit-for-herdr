@@ -41,6 +41,7 @@ ALLOWED_FIELDS = {
 }
 MAX_TOKENS_CAP = 8192
 MAX_CONCURRENT = 8
+SLOT_WAIT = 240  # seconds a request may wait for a free slot
 CONNECTION_DEADLINE = 300
 MAX_HEADER_BYTES = 16 * 1024
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -74,12 +75,18 @@ class LlmProxy:
         self.count = 0
         self.succeeded = 0  # upstream replied 2xx (RT1-05)
         self.refused = 0
+        # Diagnostics (counts and fixed names only, never content): why requests were refused,
+        # which HTTP statuses and error types the provider answered, which unknown fields came.
+        self.refusals: dict[str, int] = {}
+        self.statuses: dict[str, int] = {}
+        self.error_types: dict[str, int] = {}
+        self.unexpected_fields: set[str] = set()
         self._lock = threading.Lock()
         self._connect = connect or self._https
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(unix_path)
         os.chmod(unix_path, 0o600)
-        self.sock.listen(16)
+        self.sock.listen(64)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -118,11 +125,20 @@ class LlmProxy:
                     return
                 self._stop.wait(0.05)  # e.g. EMFILE: keep serving
                 continue
-            if not self._slots.acquire(blocking=False):
-                self._refuse(conn, 503, "too many concurrent requests")
-                conn.close()
+            # Wait for a free slot instead of refusing: SkillSpector runs more LLM calls in
+            # parallel than MAX_CONCURRENT, and a refusal fails its analysis (first CI run).
+            # Further connections wait in the listen backlog meanwhile.
+            waited = 0.0
+            while not self._slots.acquire(timeout=0.5):
+                waited += 0.5
+                if self._stop.is_set() or waited >= SLOT_WAIT:
+                    break
+            else:
+                threading.Thread(target=self._guarded, args=(conn,), daemon=True).start()
                 continue
-            threading.Thread(target=self._guarded, args=(conn,), daemon=True).start()
+            self._refuse(conn, 503, "too many concurrent requests")
+            conn.close()
+            continue
 
     def _guarded(self, conn) -> None:
         try:
@@ -132,7 +148,13 @@ class LlmProxy:
 
     def vet(self, body: dict) -> bytes | None:
         """The body to forward (re-serialized, max_tokens capped), or None to refuse."""
-        if set(body) - ALLOWED_FIELDS[self.provider] or body.get("model") != self.model:
+        extra = set(body) - ALLOWED_FIELDS[self.provider]
+        if extra:
+            with self._lock:
+                self.unexpected_fields |= {f for f in extra if isinstance(f, str)
+                                           and re.fullmatch(r"[a-z_]{1,40}", f)} if len(self.unexpected_fields) < 20 else set()
+            return None
+        if body.get("model") != self.model:
             return None
         if not isinstance(body.get("messages"), list) or not body["messages"]:
             return None
@@ -169,9 +191,15 @@ class LlmProxy:
         except OSError:
             pass
 
+    def _bump(self, table: dict, key: str) -> None:
+        with self._lock:
+            if key in table or len(table) < 20:
+                table[key] = table.get(key, 0) + 1
+
     def _refuse(self, conn, status: int, why: str) -> None:
         with self._lock:
             self.refused += 1
+        self._bump(self.refusals, why)
         self._reply(conn, status, json.dumps({"error": {"type": "hdk_proxy", "message": why}}).encode())
 
     def _handle(self, conn) -> None:
@@ -271,9 +299,17 @@ class LlmProxy:
             return self._refuse(conn, 502, "upstream response too large")
         if not re.fullmatch(r"[A-Za-z0-9/.+;=\- ]{1,100}", ctype or ""):
             ctype = "application/json"
+        self._bump(self.statuses, str(resp.status) if 100 <= resp.status <= 599 else "other")
         if 200 <= resp.status < 300:
             with self._lock:
                 self.succeeded += 1
+        else:
+            try:
+                et = json.loads(data).get("error", {}).get("type")
+            except (ValueError, AttributeError):
+                et = None
+            self._bump(self.error_types, et if isinstance(et, str) and re.fullmatch(r"[a-z_]{1,40}", et)
+                       else "unparsed")
         self._reply(conn, resp.status if 100 <= resp.status <= 599 else 502, data, ctype)
 
 

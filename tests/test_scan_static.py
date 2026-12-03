@@ -290,7 +290,8 @@ class TestLlmStage(Base):
         self.assertEqual(calls["proxy"], ("anthropic", KEY))
         self.assertNotIn(KEY, json.dumps(calls["env"]))
         self.assertTrue(s["complete"])
-        self.assertEqual(s["llm_requests"], {"sent": 7, "succeeded": 6, "refused": 1})
+        self.assertEqual({k: s["llm_requests"][k] for k in ("sent", "succeeded", "refused")},
+                         {"sent": 7, "succeeded": 6, "refused": 1})
         self.assertEqual((s["tool"]["provider"], s["tool"]["model"]), ("anthropic", MODEL))
         self.assertNotIn(KEY, json.dumps(s))
 
