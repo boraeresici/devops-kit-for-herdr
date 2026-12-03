@@ -9,4 +9,4 @@ BSD-3-Clause, MPL-2.0 (MPL files stay under MPL at file level).
 
 | Path | Upstream | Commit | License | Copyright |
 |---|---|---|---|---|
-| _(empty — filled by scripts/promote.sh)_ | | | | |
+| library/core/verification-before-completion | https://github.com/obra/superpowers | 22f0b463e7a5 | MIT | Copyright (c) 2025 Jesse Vincent |

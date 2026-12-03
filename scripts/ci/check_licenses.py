@@ -188,9 +188,17 @@ def check_library(problems: list[str]) -> None:
             rel = f"library/{profile}/{skill}"
             lic_files = [n for n in ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING") if os.path.isfile(os.path.join(sdir, n))]
             detected = None
-            if not lic_files:
-                problems.append(f"{rel}: missing upstream LICENSE file")
-            else:
+            entry0 = lock.get(rel) or {}
+            # The skill folder holds exactly the approved upstream tree (its content hash is signed),
+            # so an upstream LICENSE kept at the repository root is reproduced the REUSE way: the
+            # copyright line in REUSE.toml (override block written by promote.py from the verified
+            # licence review) plus the canonical text in LICENSES/<id>.txt.
+            reuse_way = (not lic_files and rel in overrides and entry0.get("license") in ALLOWED
+                         and os.path.isfile(os.path.join(ROOT, "LICENSES", f"{entry0.get('license')}.txt")))
+            if not lic_files and not reuse_way:
+                problems.append(f"{rel}: no LICENSE file in the skill and no REUSE.toml override with "
+                                f"LICENSES/<license>.txt")
+            elif lic_files:
                 text = read_text(os.path.join(sdir, lic_files[0]))
                 if not text.strip():
                     problems.append(f"{rel}: LICENSE file is empty")

@@ -238,6 +238,7 @@ def new_lock(text: str | None, entry: dict, a, now_s: str, validator) -> str:
 def new_notices(text: str | None, path: str, row: list[str]) -> str:
     lines = (text if text is not None else NOTICE_HEAD).splitlines()
     line = "| " + " | ".join([path] + row) + " |"
+    lines = [ln for ln in lines if not ln.startswith("| _(empty")]  # placeholder row of the template
     idx = [i for i, ln in enumerate(lines) if ln.startswith("|") and ln.split("|")[1].strip() == path]
     if idx:
         lines[idx[0]] = line
@@ -290,6 +291,9 @@ def promote(a) -> str:
              "license": fetch["license"], "content_hash": facts["hash"], "scan": facts["scan"],
              "review": dict({"reviewer": a.reviewer, "reviewed_at": now_s, "prod_write": a.prod_write == "yes"},
                             **({"notes": a.notes} if a.notes else {}))}
+    if not os.path.isfile(os.path.join(root, "LICENSES", f"{fetch['license']}.txt")):
+        # The skill folder stays the exact approved tree, so the licence text lives in LICENSES/.
+        fail(f"LICENSES/{fetch['license']}.txt is missing (add it with: reuse download {fetch['license']})")
     lock_p, notes_p, reuse_p = (os.path.join(root, n) for n in ("library.lock", "THIRD_PARTY_NOTICES.md", "REUSE.toml"))
     old_texts = [_read(p) for p in (lock_p, notes_p, reuse_p)]
     review = fetch.get("license_review") if isinstance(fetch.get("license_review"), list) else []

@@ -21,3 +21,11 @@ SPDX-License-Identifier = "Apache-2.0"
 # precedence = "override"
 # SPDX-FileCopyrightText = "Docker, Inc."
 # SPDX-License-Identifier = "Apache-2.0"
+
+# BEGIN hdk library (managed by scripts/promote.py)
+[[annotations]]
+path = "library/core/verification-before-completion/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2025 Jesse Vincent"
+SPDX-License-Identifier = "MIT"
+# END hdk library

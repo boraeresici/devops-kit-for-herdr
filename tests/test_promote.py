@@ -34,6 +34,9 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.root = os.path.join(self.tmp, "repo")
         os.mkdir(self.root)
+        os.mkdir(os.path.join(self.root, "LICENSES"))
+        with open(os.path.join(self.root, "LICENSES", "MIT.txt"), "w") as f:
+            f.write("MIT License\n")
         self.skill = os.path.join(self.tmp, "q", "acme", *PATH.split("/"))
         os.makedirs(os.path.join(self.skill, "scripts"))
         self.write("SKILL.md", "---\nname: docker-build\n---\nBuild images.\n")
@@ -90,6 +93,12 @@ class Base(unittest.TestCase):
 
 
 class Happy(Base):
+    def test_licence_text_required(self):
+        os.unlink(os.path.join(self.root, "LICENSES", "MIT.txt"))
+        rc, out, err = self.run_p()
+        self.assertEqual(rc, 1)
+        self.assertIn("LICENSES/MIT.txt", err)
+
     def test_review_notes(self):
         rc, out, err = self.run_p(notes="EA2 false positive; run on a clean work tree")
         self.assertEqual(rc, 0, err)
