@@ -15,7 +15,7 @@ permissions:
 # add CODEOWNERS for .github/ and scripts/ci/, and a library.lock verify job.
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04  # jail tests need unprivileged user namespaces
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
