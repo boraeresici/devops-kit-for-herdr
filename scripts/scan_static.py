@@ -270,9 +270,15 @@ def llm_incomplete_reason(report: dict) -> str | None:
         return "no_llm_calls_attempted"
     if succeeded != attempted:
         return f"llm_calls_failed:{_int(succeeded, 0, 10**6)}/{attempted}"
-    for flag, want in (("llm_requested", True), ("llm_available", True), ("llm_degraded", False)):
+    for flag, want in (("llm_requested", True), ("llm_available", True)):
         if meta.get(flag) is not want:
             return f"{flag}={meta.get(flag) if isinstance(meta.get(flag), bool) else 'missing'}"
+    # SkillSpector v2.13.7 (nodes/report.py) sets llm_degraded only to True, and only with an
+    # llm_error; a clean run has neither key (second CI run). Absent or False is clean.
+    if "llm_degraded" in meta and meta["llm_degraded"] is not False:
+        return "llm_degraded=true"
+    if "llm_error" in meta:
+        return "llm_error"
     for aid in LLM_ANALYZERS:
         status = by_id.get(aid)
         if aid == "meta_analyzer" and status is None:

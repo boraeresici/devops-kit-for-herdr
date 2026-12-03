@@ -254,11 +254,17 @@ class TestLlmStage(Base):
             with self.assertRaises(ss.ScanError):
                 ss.llm_setup(provider, src)
 
+    def test_clean_run_without_degraded_key(self):
+        # SkillSpector v2.13.7 omits llm_degraded on a clean run (second scan-llm run in CI).
+        meta = {k: v for k, v in LLM_META.items() if k != "llm_degraded"}
+        self.assertIsNone(ss.llm_incomplete_reason(dict(LLM_REPORT, metadata=meta)))
+
     def test_llm_complete_requires_real_llm_run(self):
         self.assertTrue(ss.summarize(LLM_REPORT, self.skill, llm=True)["complete"])
         self.assertEqual(ss.summarize(LLM_REPORT, self.skill, llm=True)["tool"]["mode"], "llm")
         for meta in (dict(LLM_META, llm_available=False), dict(LLM_META, llm_requested=False),
-                     dict(LLM_META, llm_degraded=True), {k: v for k, v in LLM_META.items() if k != "llm_degraded"},
+                     dict(LLM_META, llm_degraded=True), dict(LLM_META, llm_degraded="yes"),
+                     dict(LLM_META, llm_error="x"),
                      dict(LLM_META, llm_calls_attempted=0, llm_calls_succeeded=0),
                      dict(LLM_META, llm_calls_succeeded=4)):
             self.assertFalse(ss.summarize(dict(LLM_REPORT, metadata=meta), self.skill, llm=True)["complete"], meta)
