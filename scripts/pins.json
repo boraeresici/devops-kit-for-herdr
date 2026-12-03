@@ -35,5 +35,31 @@
         "be98c287f7613fdd642c5f462f62e3b81b73a9353ea3508bb5937c175dd18c8d"
       ]
     }
+  },
+  "cosign": {
+    "repo": "https://github.com/sigstore/cosign",
+    "tag": "v3.1.6",
+    "commit": "252f10a80ba871152a12e5ee324ad1e02c85d079",
+    "committed_at": "2026-11-25T16:32:12-05:00",
+    "license": "Apache-2.0",
+    "_note": "Signs releases in CI (keyless, GitHub OIDC) and verifies them on install (S3.2).",
+    "assets": {
+      "linux_amd64": [
+        "cosign-linux-amd64",
+        "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+      ],
+      "linux_arm64": [
+        "cosign-linux-arm64",
+        "bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334"
+      ],
+      "darwin_amd64": [
+        "cosign-darwin-amd64",
+        "a91eebd5824c1d40a2f3fb730a65f470ec0acf99e5c63dc7b79c322eeb9b5549"
+      ],
+      "darwin_arm64": [
+        "cosign-darwin-arm64",
+        "0ce6045c42e9f21427b3a8b70d54b130ca35cdd88a38358cc303fc6fec7366ba"
+      ]
+    }
   }
 }
