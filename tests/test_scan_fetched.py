@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -129,6 +130,41 @@ class TestPackUnpack(unittest.TestCase):
             json.dump({"id": "demo", "commit": C, "content_hash": {f"skills/s{i}": "x" for i in range(sf.MAX_SKILLS + 1)}}, f)
         with self.assertRaises(sf.Fail):
             sf.skills(self.src)
+
+
+class TestSeal(unittest.TestCase):
+    """Scan results leave CI only encrypted to the maintainer (age); a fake age records the call."""
+
+    def test_seal_packs_only_result_files(self):
+        tmp = tempfile.mkdtemp(prefix="hdk-seal-")
+        try:
+            out = os.path.join(tmp, "out")
+            os.makedirs(os.path.join(out, "q"))
+            for n in ("fetch.json", "scan-0.json", "decision-0.json", "other.txt"):
+                with open(os.path.join(out, n), "w") as f:
+                    f.write("{}")
+            log = os.path.join(tmp, "age.log")
+            fake = os.path.join(tmp, "age")
+            with open(fake, "w") as f:
+                f.write(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{log}"\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && o=$2; shift; done\ncp "$1" "$o"\n')
+            os.chmod(fake, 0o755)
+            dest = os.path.join(tmp, "sealed.tar.age")
+            self.assertEqual(sf.main([out, "seal", dest, "--age", fake]), 0)
+            args = open(log).read().split()
+            self.assertEqual(args[:3], ["--encrypt", "-R", os.path.join(sf.SCRIPTS, "ci", "maintainer.age.recipients")])
+            with tarfile.open(dest) as tf:
+                self.assertEqual(sorted(tf.getnames()), ["decision-0.json", "fetch.json", "scan-0.json"])
+            empty = os.path.join(tmp, "empty")
+            os.makedirs(empty)
+            self.assertEqual(sf.main([empty, "seal", dest, "--age", fake]), 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_recipients_file_has_one_key(self):
+        with open(os.path.join(sf.SCRIPTS, "ci", "maintainer.age.recipients")) as f:
+            keys = [l for l in f.read().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(keys), 1)
+        self.assertTrue(keys[0].startswith("age1"))
 
 
 if __name__ == "__main__":

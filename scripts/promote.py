@@ -3,7 +3,7 @@
 """Promote one human-approved, quarantined skill into library/ (S3.1).
 
     python3 scripts/promote.py --decision decision.json --scan scan.json --fetch fetch.json \
-        --source-id ID --path UPSTREAM_PATH --reviewer NAME --prod-write yes|no \
+        --source-id ID --path UPSTREAM_PATH --reviewer NAME --prod-write yes|no [--notes TEXT] \
         [--profile P] [--sources sources.yaml] [--repo-root .] [--now RFC3339] [--replace]
 
 Running this command IS the human approval: scores never gate anything. Fail closed (exit 1,
@@ -104,6 +104,8 @@ def check_inputs(a, decision, scan, fetch, now_s: str) -> dict:
     if (flags.get("prod_write") is not False or flags.get("requires_hardware_approval") is not False
             or "prod_write" in reasons) and a.prod_write != "yes":
         fail("decision flags production write or hardware approval: pass --prod-write yes to acknowledge")
+    if a.notes is not None and not re.fullmatch(r"[^\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]{1,1000}", a.notes):
+        fail("notes must be plain printable text, 1-1000 characters")
     r = a.reviewer
     if not r or r != r.strip() or len(r) > 100 or BAD_REVIEWER.search(r) or not r.isprintable():
         fail("reviewer must be plain printable text, 1-100 characters")
@@ -286,7 +288,8 @@ def promote(a) -> str:
     entry = {"id": sid, "profile": profile, "path": rel,
              "upstream": {"repo": fetch["repo"], "commit": facts["commit"], "path": a.path},
              "license": fetch["license"], "content_hash": facts["hash"], "scan": facts["scan"],
-             "review": {"reviewer": a.reviewer, "reviewed_at": now_s, "prod_write": a.prod_write == "yes"}}
+             "review": dict({"reviewer": a.reviewer, "reviewed_at": now_s, "prod_write": a.prod_write == "yes"},
+                            **({"notes": a.notes} if a.notes else {}))}
     lock_p, notes_p, reuse_p = (os.path.join(root, n) for n in ("library.lock", "THIRD_PARTY_NOTICES.md", "REUSE.toml"))
     old_texts = [_read(p) for p in (lock_p, notes_p, reuse_p)]
     review = fetch.get("license_review") if isinstance(fetch.get("license_review"), list) else []
@@ -349,6 +352,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--source-id", required=True)
     ap.add_argument("--path", required=True)
     ap.add_argument("--reviewer", required=True)
+    ap.add_argument("--notes", help="review notes for library.lock (plain text, at most 1000 characters)")
     ap.add_argument("--prod-write", required=True, choices=["yes", "no"])
     ap.add_argument("--profile")
     ap.add_argument("--sources", help="sources file (YAML) to read the profile from; default <repo-root>/sources.yaml")

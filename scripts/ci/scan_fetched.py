@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
@@ -111,6 +112,35 @@ def skills(out: str) -> list[tuple[int, str, str]]:
     return result
 
 
+SEALED = re.compile(r"(fetch|scan-[0-9]{1,2}|decision-[0-9]{1,2})\.json")
+
+
+def seal(out: str, dest: str, age: str, recipients: str) -> None:
+    """Encrypt fetch.json, scan-N.json and decision-N.json to the maintainer's age key.
+
+    These hold validated fields only (rule ids, files, lines, hashes; no text from the skill),
+    but finding details help an attacker tune an evasion, so they leave CI only encrypted.
+    The maintainer decrypts them locally to run promote.py."""
+    names = sorted(n for n in os.listdir(out) if SEALED.fullmatch(n) and os.path.isfile(os.path.join(out, n))
+                   and not os.path.islink(os.path.join(out, n)))
+    if "fetch.json" not in names or not any(n.startswith("decision-") for n in names):
+        raise Fail("seal: nothing to seal (run fetch, scan and decide first)")
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = os.path.join(tmp, "results.tar")
+        with tarfile.open(plain, "w", format=tarfile.PAX_FORMAT) as tf:
+            for n in names:
+                info = tf.gettarinfo(os.path.join(out, n), arcname=n)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                info.mode = 0o644
+                with open(os.path.join(out, n), "rb") as f:
+                    tf.addfile(info, f)
+        r = subprocess.run([age, "--encrypt", "-R", recipients, "-o", dest, plain],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise Fail("seal: age failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:200])
+
+
 def llm_diagnostics(scan_out: str) -> str:
     """One public line per skill: stage completeness and LLM request counts. Counts, HTTP
     statuses and fixed error-type names only, no finding or skill text."""
@@ -159,7 +189,9 @@ def main(argv: list[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("mode", choices=("pack", "unpack", "scan", "decide"))
+    ap.add_argument("mode", choices=("pack", "unpack", "scan", "decide", "seal"))
+    ap.add_argument("--age", help="seal: age binary")
+    ap.add_argument("--recipients", default=os.path.join(SCRIPTS, "ci", "maintainer.age.recipients"))
     ap.add_argument("tarball", nargs="?")
     ap.add_argument("--source-id")
     ap.add_argument("--sources", default=os.path.join(SCRIPTS, "..", "sources.yaml"))
@@ -170,6 +202,12 @@ def main(argv: list[str]) -> int:
                 raise Fail("tar file path required")
             (pack if a.mode == "pack" else unpack)(a.out, a.tarball)
             print(f"scan-fetched: {a.mode} done")
+            return 0
+        if a.mode == "seal":
+            if not (a.tarball and a.age):
+                raise Fail("seal needs an output path and --age")
+            seal(a.out, a.tarball, a.age, a.recipients)
+            print("scan-fetched: seal done")
             return 0
         items = skills(a.out)
         for i, path, skill in items:

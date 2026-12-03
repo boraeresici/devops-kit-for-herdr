@@ -90,6 +90,19 @@ class Base(unittest.TestCase):
 
 
 class Happy(Base):
+    def test_review_notes(self):
+        rc, out, err = self.run_p(notes="EA2 false positive; run on a clean work tree")
+        self.assertEqual(rc, 0, err)
+        lock = json.load(open(os.path.join(self.root, "library.lock")))
+        self.assertEqual(lock["skills"][0]["review"]["notes"], "EA2 false positive; run on a clean work tree")
+        _, v = p._schema()
+        self.assertEqual(list(v.iter_errors(lock)), [])
+
+    def test_review_notes_must_be_plain(self):
+        rc, out, err = self.run_p(notes="line one\nline two")
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "library.lock")))
+
     def test_promote_and_replace(self):
         rc, out, err = self.run_p()
         self.assertEqual((rc, err), (0, ""), out)

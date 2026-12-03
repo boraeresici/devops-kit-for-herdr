@@ -61,5 +61,31 @@
         "0ce6045c42e9f21427b3a8b70d54b130ca35cdd88a38358cc303fc6fec7366ba"
       ]
     }
+  },
+  "age": {
+    "repo": "https://github.com/FiloSottile/age",
+    "tag": "v1.3.2",
+    "commit": "b74dce4cdbe35b5e5f66c06d9612b72f89028758",
+    "committed_at": "2026-08-29T17:40:19+00:00",
+    "license": "BSD-3-Clause",
+    "_note": "Encrypts scan results to the maintainer key in CI (scan-llm). Upstream publishes no checksum file; sha256 recorded at pin time (2026-12-03).",
+    "assets": {
+      "linux_amd64": [
+        "age-v1.3.2-linux-amd64.tar.gz",
+        "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10"
+      ],
+      "linux_arm64": [
+        "age-v1.3.2-linux-arm64.tar.gz",
+        "6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4"
+      ],
+      "darwin_amd64": [
+        "age-v1.3.2-darwin-amd64.tar.gz",
+        "1d1e4bc66e1427edad7739ae7616157de0e79db8b6d2a1497d7d9925fb06a539"
+      ],
+      "darwin_arm64": [
+        "age-v1.3.2-darwin-arm64.tar.gz",
+        "e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5"
+      ]
+    }
   }
 }
