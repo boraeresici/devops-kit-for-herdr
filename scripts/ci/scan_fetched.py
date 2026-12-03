@@ -172,7 +172,12 @@ def main(argv: list[str]) -> int:
             scan_out = os.path.join(a.out, f"scan-{i}.json")
             if a.mode == "scan":
                 run([os.path.join(SCRIPTS, "scan.py"), skill, "--no-cache", "--out", scan_out])
-                print(f"scan-fetched: skill {i} ({path}): {llm_diagnostics(scan_out)}")
+                line = f"scan-fetched: skill {i} ({path}): {llm_diagnostics(scan_out)}"
+                print(line)
+                summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+                if summary_file:  # also on the run page, next to the public summary
+                    with open(summary_file, "a", encoding="utf-8") as f:
+                        f.write(f"`{line.replace('`', '')}`\n\n")
             else:
                 if not (a.source_id and ID.fullmatch(a.source_id)):
                     raise Fail("--source-id required")
