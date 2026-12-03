@@ -107,4 +107,16 @@ jobs:
           for d in "$RUNNER_TEMP"/out/decision-*.json; do
             python scripts/ci/public_summary.py "$d" --markdown >> "$GITHUB_STEP_SUMMARY"
           done
-      # Ayrıntılı karar belgeleri yayınlanmaz. Karar bekliyor: age ile yalnız bakımcı anahtarına şifreleyip yükleme.
+      # Detailed results leave CI only encrypted to the maintainer's age key
+      # (scripts/ci/maintainer.age.recipients); used locally for promote.py.
+      - name: Seal results for the maintainer (age)
+        run: |
+          HDK_TOOLS="$RUNNER_TEMP/hdk-tools" sh scripts/install_age.sh
+          python scripts/ci/scan_fetched.py "$RUNNER_TEMP/out" seal "$RUNNER_TEMP/sealed.tar.age" \
+            --age "$RUNNER_TEMP/hdk-tools/age/bin/age"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-results
+          path: ${{ runner.temp }}/sealed.tar.age
+          retention-days: 7
+          if-no-files-found: error
