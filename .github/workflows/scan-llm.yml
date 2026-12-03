@@ -12,6 +12,7 @@
 #   o adımda da yalnız host'taki LLM proxy'sinde (scripts/lib/llm_proxy.py); tarayıcı hapsi ağsız ve anahtarsız.
 # - Action'lar tam SHA'ya, pip bağımlılıkları hash'e sabit.
 # - Public'e yalnız özet; tam raporlar stdout'a basılmaz (--out), artifact olarak yüklenmez.
+# Registered after Actions was enabled (2026-12-03).
 name: scan-llm
 
 on:
