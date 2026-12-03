@@ -443,6 +443,36 @@ class TestSkillInspection(unittest.TestCase):
         self.assertEqual(run(policy=policy)["outcome"], "review_light")
 
 
+class TestPartialAnalysis(unittest.TestCase):
+    """Decision B (2026-12-03): text files skillshare skips go to detailed review, never light."""
+
+    def partial(self, files, **kw):
+        s = scan(**kw)
+        s["stages"]["skillshare"]["unanalyzed_files"] = files
+        return s
+
+    def test_detailed_review_with_files_listed(self):
+        doc = run(self.partial(["examples/main.tf", "examples/d.csv"]))
+        self.assertEqual(doc["outcome"], "review_detailed")
+        self.assertIn("partial_analysis", doc["reasons"])
+        self.assertEqual(doc["stages"]["skillshare"]["unanalyzed_files"], ["examples/d.csv", "examples/main.tf"])
+
+    def test_empty_list_is_plain_complete(self):
+        self.assertEqual(run(self.partial([]))["outcome"], "review_light")
+
+    def test_llm_stage_required_whatever_the_policy(self):
+        doc = run(self.partial(["main.tf"], llm="no"))   # POLICY here has require_llm false
+        self.assertEqual(doc["outcome"], "reject")
+        self.assertIn("llm_required", doc["reasons"])
+
+    def test_bad_lists_are_invalid(self):
+        for bad in ("main.tf", ["../x.tf"], [1], ["a.tf", "a.tf"], ["f%d.tf" % i for i in range(51)]):
+            with self.subTest(bad=bad):
+                doc = run(self.partial(bad))
+                self.assertEqual(doc["outcome"], "reject")
+                self.assertIn("invalid_scan", doc["reasons"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

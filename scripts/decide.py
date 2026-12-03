@@ -12,7 +12,9 @@ approval is recorded elsewhere and is allowed only when the outcome is not "reje
   finding (CRITICAL, or any finding of a stage whose verdict is DO_NOT_INSTALL /
   critical) without a valid waiver; a finding with an unknown rule id or severity.
 - review_detailed: any finding, any applied waiver, production write capability, unknown
-  capability, or no LLM stage (reject instead when policy.json sets require_llm).
+  capability, rich content, or no LLM stage (reject instead when policy.json sets
+  require_llm); partial_analysis when skillshare skipped only listed text files (Terraform,
+  HTML, CSV, config...): the reviewer reads those files by hand, and the LLM stage is required.
 - review_light: none of the above. Scores are recorded but never decide anything.
 Waivers (schemas/waivers.schema.json) unblock listed findings for one exact content hash
 for at most 90 days. They never override an incomplete scan, a hash or a license problem.
@@ -216,6 +218,19 @@ def decide(scan, report, *, source_id: str, policy: dict, now: datetime, waivers
             stage_out[name] = {"status": "invalid"}
             continue
         stage_out[name] = {"status": "complete", "score": score, field: verdict, "findings": len(fs)}
+        if name == "skillshare" and "unanalyzed_files" in st:
+            un = st["unanalyzed_files"]
+            if not (isinstance(un, list) and len(un) <= 50
+                    and all(isinstance(x, str) and FILE_RE.fullmatch(x) and not x.startswith("/")
+                            and ".." not in x.split("/") for x in un) and len(set(un)) == len(un)):
+                reasons.add("invalid_scan")
+                stage_out[name] = {"status": "invalid"}
+                continue
+            if un:
+                # Decision B: skipped text files go to detailed review, read by hand; the LLM
+                # stage is then required whatever the policy says.
+                reasons.add("partial_analysis")
+                stage_out[name]["unanalyzed_files"] = sorted(un)
         if verdict == verdicts[-1]:           # the whole stage blocks: every finding needs a waiver
             for f in fs:
                 f["blocking"] = True
@@ -236,7 +251,8 @@ def decide(scan, report, *, source_id: str, policy: dict, now: datetime, waivers
         findings += fs
     llm_missing = stage_out["llm"]["status"] == "not_run"
     if llm_missing:
-        reasons.add("llm_required" if policy["require_llm"] else "llm_stage_missing")
+        reasons.add("llm_required" if policy["require_llm"] or "partial_analysis" in reasons
+                    else "llm_stage_missing")
 
     # --- blocking findings and waivers ---
     good, ignored = _usable_waivers(waivers, chash, now, policy["max_waiver_days"])

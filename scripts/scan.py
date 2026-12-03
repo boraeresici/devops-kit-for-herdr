@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,17 +73,69 @@ def summarize_skillshare(report, skill_dir: str) -> dict:
             "line": ss._int(f.get("line"), 1, 10_000_000),
         })
     analyzability = r.get("analyzability")
-    complete = (len(results) == 1 and ss._int(summary.get("scanErrors"), 0, 0) == 0
-                and analyzability == 1 and ss._int(r.get("skippedFiles"), 0, 0) == 0
-                and ss._int(r.get("binaryFiles"), 0, 0) == 0)
+    clean = (len(results) == 1 and ss._int(summary.get("scanErrors"), 0, 0) == 0
+             and ss._int(r.get("binaryFiles"), 0, 0) == 0 and ss._int(r.get("oversizedFiles"), 0, 0) == 0)
+    skipped = ss._int(r.get("skippedFiles"), 0, 100_000)
+    complete = clean and analyzability == 1 and skipped == 0
+    unanalyzed: list[str] = []
+    if clean and not complete and skipped:
+        # Partial analysis (decision B, 2026-12-03): skillshare skips some plain text formats
+        # (Terraform, HTML, CSV, config...). The stage still counts as complete when every
+        # skipped file is accounted for by that list; decide.py then sends the skill to detailed
+        # review with reason partial_analysis, and the reviewer reads those files by hand.
+        eligible = partial_files(skill_dir)
+        if eligible is not None and len(eligible) == skipped:
+            complete, unanalyzed = True, eligible
     label = r.get("riskLabel")
     return {
         "tool": {"name": "skillshare", "tag": PINS["skillshare"]["tag"], "mode": "audit"},
         "complete": complete,
+        "unanalyzed_files": unanalyzed,
         "score": ss._int(r.get("riskScore"), 0, 100),
         "label": label if label in SS_LABELS else None,
         "issues": sorted(findings, key=lambda i: (i["file"] or "", i["line"] or 0, i["rule_id"])),
     }
+
+
+# Text formats the pinned skillshare skips and a person can read (checked against v0.31.0 in
+# tests/test_scan_pipeline.py). No scripts or build files: those must be analysed.
+PARTIAL_EXT = {".tf", ".tfvars", ".hcl", ".html", ".htm", ".csv", ".tsv", ".xml", ".ini", ".conf", ".cfg",
+               ".tpl", ".tmpl", ".gotmpl", ".j2", ".properties", ".rego", ".jsonnet", ".sql"}
+PARTIAL_NAMES = {".env.example"}
+MAX_PARTIAL_FILES = 50
+MAX_PARTIAL_BYTES = 256 * 1024
+
+
+def partial_files(skill_dir: str) -> list[str] | None:
+    """Files of the skill that skillshare cannot analyse but a reviewer can read, or None if
+    any of them is not plain, valid UTF-8 text of a listed type in a visible folder."""
+    out = []
+    for dirpath, dirs, names in os.walk(skill_dir):
+        dirs.sort()
+        for n in sorted(names):
+            rel = os.path.relpath(os.path.join(dirpath, n), skill_dir)
+            low = n.lower()
+            if not (os.path.splitext(low)[1] in PARTIAL_EXT or low in PARTIAL_NAMES):
+                continue
+            parts = rel.split(os.sep)
+            if any(p.startswith(".") for p in parts[:-1]) or (n.startswith(".") and low not in PARTIAL_NAMES):
+                return None
+            full = os.path.join(dirpath, n)
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o111 or st.st_size > MAX_PARTIAL_BYTES:
+                return None
+            with open(full, "rb") as f:
+                data = f.read()
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            if b"\x00" in data:
+                return None
+            out.append("/".join(parts))
+    if len(out) > MAX_PARTIAL_FILES:
+        return None
+    return out
 
 
 def scan_skillshare(skill_dir: str, binary: str) -> dict:
