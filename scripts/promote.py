@@ -121,8 +121,13 @@ def check_inputs(a, decision, scan, fetch, now_s: str) -> dict:
         "pipeline": scan.get("pipeline"), "skillspector": {"tag": st.get("tag"), "commit": st.get("commit")},
         "skillshare": {"tag": sh.get("tag")}, "llm": {"provider": provider, "model": model},
         "decision": {"outcome": decision["outcome"], "policy_version": decision.get("policy_version"),
-                     "document_sha256": hashlib.sha256(open(a.decision, "rb").read()).hexdigest()},
+                     "document_sha256": _sha256_file(a.decision)},
         "complete": True, "scanned_at": decision.get("evaluated_at") or now_s}}
+
+
+def _sha256_file(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def pick_profile(a, root: str, schema: dict) -> str:

@@ -36,7 +36,9 @@ ALLOWED = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MPL-2.0"}
 SKIP_TOP = {".git", "LICENSES", "planning", "node_modules", ".venv", "quarantine", "reports", "local"}
 MAX_READ = 5 * 1024 * 1024
 
+# REUSE-IgnoreStart
 SPDX_LINE = re.compile(r"SPDX-License-Identifier:\s*((?:(?!-->)[^\n\r*#`])+)", re.I)
+# REUSE-IgnoreEnd
 SPDX_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*")
 SPDX_OPERATORS = {"AND", "OR", "WITH"}
 MARKERS = [
