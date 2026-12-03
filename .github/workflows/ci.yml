@@ -11,22 +11,26 @@ on:
 permissions:
   contents: read
 
-# TODO(S1.4, before first signed release): pin every action to a full commit SHA,
-# add CODEOWNERS for .github/ and scripts/ci/, and a library.lock verify job.
+# Every action pinned to a full commit SHA (S3.2; Node 24 majors).
 jobs:
   tests:
     runs-on: ubuntu-22.04  # jail tests need unprivileged user namespaces
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install "jsonschema[format]==4.*" "pyyaml==6.*"
+      - run: pip install --require-hashes --no-deps -r scripts/ci/requirements-ci.txt
+      - run: pip install --require-hashes --no-deps -r scripts/ci/requirements-test.txt
+      - name: Pinned cosign for the offline identity tests (S3.2)
+        run: HDK_TOOLS="$RUNNER_TEMP/hdk-tools" sh scripts/install_cosign.sh
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        env:
+          HDK_REQUIRE_REAL_COSIGN: "1"   # the Sigstore identity tests must run, not skip
+        run: HDK_TOOLS="$RUNNER_TEMP/hdk-tools" python -m unittest discover -s tests -v
       - name: Schemas are valid
         run: |
           python - <<'EOF'
@@ -40,27 +44,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: License gate (no copyleft, library/ licenses listed)
         run: python scripts/ci/check_licenses.py
       - name: REUSE compliance
-        uses: fsfe/reuse-action@v5
+        uses: fsfe/reuse-action@bb774aa972c2a89ff34781233d275075cbddf542 # v5.0.0
 
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -69,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -83,13 +87,13 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install "uv==0.11.32" "jsonschema[format]==4.*" "pyyaml==6.*"
+      - run: pip install --require-hashes --no-deps -r scripts/ci/requirements-ci.txt
       - name: Scanner jail must work here (never skip silently)
         working-directory: tests
         run: python -c "import test_scan_static as t; assert t._jail_works(), 'scanner jail unavailable'"
