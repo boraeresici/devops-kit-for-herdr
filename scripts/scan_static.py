@@ -253,30 +253,40 @@ LLM_ANALYZERS = ("mcp_tool_poisoning", "semantic_developer_intent", "semantic_qu
                  "semantic_security_discovery", "meta_analyzer")
 
 
-def llm_complete(report: dict) -> bool:
-    """True only if the LLM analysis really ran: requested, provider available, not degraded,
-    at least one LLM call and every call succeeded, and each LLM analyzer completed (or had
-    nothing to do; meta_analyzer may be skipped when there was nothing to filter)."""
+def llm_incomplete_reason(report: dict) -> str | None:
+    """None if the LLM analysis really ran: requested, provider available, not degraded, at
+    least one LLM call and every call succeeded, and each LLM analyzer completed (or had nothing
+    to do; meta_analyzer may be skipped when there was nothing to filter). Otherwise a short
+    reason built from fixed words and validated names, safe to print publicly."""
     meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
     comp = report.get("analysis_completeness") if isinstance(report.get("analysis_completeness"), dict) else {}
     statuses = comp.get("analyzer_statuses") if isinstance(comp.get("analyzer_statuses"), list) else []
     ids = [a.get("analyzer_id") for a in statuses if isinstance(a, dict)]
     if len(ids) != len(set(ids)):
-        return False  # the same analyzer reported twice: do not guess which one is true
+        return "duplicate_analyzer"  # the same analyzer reported twice: do not guess which one is true
     by_id = {a.get("analyzer_id"): a.get("status") for a in statuses if isinstance(a, dict)}
     attempted, succeeded = meta.get("llm_calls_attempted"), meta.get("llm_calls_succeeded")
-    if not (_int(attempted, 1, 10**6) is not None and succeeded == attempted):
-        return False
-    if not (meta.get("llm_requested") is True and meta.get("llm_available") is True
-            and meta.get("llm_degraded") is False):
-        return False
+    if _int(attempted, 1, 10**6) is None:
+        return "no_llm_calls_attempted"
+    if succeeded != attempted:
+        return f"llm_calls_failed:{_int(succeeded, 0, 10**6)}/{attempted}"
+    for flag, want in (("llm_requested", True), ("llm_available", True), ("llm_degraded", False)):
+        if meta.get(flag) is not want:
+            return f"{flag}={meta.get(flag) if isinstance(meta.get(flag), bool) else 'missing'}"
     for aid in LLM_ANALYZERS:
         status = by_id.get(aid)
         if aid == "meta_analyzer" and status is None:
             continue
         if status not in ("completed", "not_applicable"):
-            return False
-    return any(by_id.get(a) == "completed" for a in LLM_ANALYZERS)
+            shown = status if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,30}", status) else "other"
+            return f"analyzer:{aid}={shown if status is not None else 'missing'}"
+    if not any(by_id.get(a) == "completed" for a in LLM_ANALYZERS):
+        return "no_llm_analyzer_completed"
+    return None
+
+
+def llm_complete(report: dict) -> bool:
+    return llm_incomplete_reason(report) is None
 
 
 def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
@@ -302,13 +312,27 @@ def summarize(report: dict, skill_dir: str, llm: bool = False) -> dict:
             "file": _real_file(skill_dir, loc.get("file")),
             "line": _int(loc.get("start_line"), 1, 10_000_000),
         })
-    complete = report.get("execution_successful") is True and comp.get("is_complete") is True
-    if llm:
-        complete = complete and llm_complete(report)
+    reason = None
+    if report.get("execution_successful") is not True:
+        reason = "execution_failed"
+    elif comp.get("is_complete") is not True:
+        # Which analyzers did not complete (validated names), to tell a fix from a policy matter.
+        bad = []
+        for a in comp.get("analyzer_statuses") if isinstance(comp.get("analyzer_statuses"), list) else []:
+            ignore = ("completed", "not_applicable") + (() if llm else ("disabled",))  # LLM analyzers are off in static mode
+            if isinstance(a, dict) and a.get("status") not in ignore:
+                aid, st = a.get("analyzer_id"), a.get("status")
+                ok = lambda v: isinstance(v, str) and re.fullmatch(r"[a-z_]{1,40}", v)
+                bad.append(f"{aid if ok(aid) else 'other'}={st if ok(st) else 'other'}")
+        reason = "analysis_incomplete" + (":" + ",".join(sorted(bad)[:8]) if bad else "")
+    elif llm:
+        reason = llm_incomplete_reason(report)
+    complete = reason is None
     rec = risk.get("recommendation")
     return {
         "tool": {"name": "skillspector", "tag": PIN["tag"], "commit": PIN["commit"], "mode": "llm" if llm else "static"},
         "complete": complete,
+        "incomplete_reason": reason,
         "score": _int(risk.get("score"), 0, 100),
         "recommendation": rec if rec in RECOMMENDATIONS else None,
         "issues": sorted(issues, key=lambda i: (i["file"] or "", i["line"] or 0, i["rule_id"])),

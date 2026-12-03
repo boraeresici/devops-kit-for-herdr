@@ -119,8 +119,12 @@ def llm_diagnostics(scan_out: str) -> str:
             stages = json.load(f).get("stages", {})
     except (OSError, ValueError, AttributeError):
         return "no scan result"
-    parts = [f"{n}={'complete' if (stages.get(n) or {}).get('complete') is True else 'incomplete'}"
-             for n in ("skillspector", "skillshare", "llm")]
+    parts = []
+    for n in ("skillspector", "skillshare", "llm"):
+        st = stages.get(n) or {}
+        why = st.get("incomplete_reason")
+        why = f"({why})" if isinstance(why, str) and re.fullmatch(r"[a-z_=:,/0-9]{1,300}", why) else ""
+        parts.append(f"{n}={'complete' if st.get('complete') is True else 'incomplete' + why}")
     req = (stages.get("llm") or {}).get("llm_requests")
     if isinstance(req, dict):
         safe = lambda d: {str(k)[:40]: v for k, v in d.items() if isinstance(v, int)} if isinstance(d, dict) else {}
