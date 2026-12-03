@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+# Upstream skill candidates (schemas/sources.schema.json). Adding a source here only allows the
+# scan-llm workflow to fetch, scan and decide it; promotion to library/ needs a human approval.
+version: 1
+sources:
+  - id: superpowers
+    repo: https://github.com/obra/superpowers
+    commit: 22f0b463e7a5e579904dd6211a520321035526f7
+    paths:
+      - skills/systematic-debugging
+      - skills/verification-before-completion
+    profile: core
+    license: MIT
+    license_holder: Jesse Vincent
+    status: candidate
+    prod_write: false
+    notes: First end-to-end LLM scan target; general engineering skills, not DevOps-specific.
