@@ -156,9 +156,15 @@ def llm_setup(provider: str, source: dict | None = None) -> tuple[dict, str]:
     source = os.environ if source is None else source
     if provider not in LLM_KEY_VARS:
         raise ScanError("unknown LLM provider (anthropic | openrouter)")
-    key = source.get(LLM_KEY_VARS[provider]) or ""
+    var = LLM_KEY_VARS[provider]
+    key = (source.get(var) or "").strip()  # a pasted secret often ends with a newline
+    if not key:
+        raise ScanError(f"LLM stage needs {var}: not set (check the secret name and that the job "
+                        "runs in the environment that holds it)")
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{20,300}", key):
-        raise ScanError(f"LLM stage needs {LLM_KEY_VARS[provider]} (missing or malformed)")
+        # Never print the key; length and character classes are enough to diagnose.
+        raise ScanError(f"LLM stage needs {var}: malformed ({len(key)} characters; allowed are "
+                        "A-Z a-z 0-9 _ . : - and 20-300 characters; spaces or quotes inside?)")
     base = f"http://127.0.0.1:{RELAY_PORT}"
     if provider == "anthropic":
         env = {"SKILLSPECTOR_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": DUMMY_KEY, "ANTHROPIC_BASE_URL": base}
