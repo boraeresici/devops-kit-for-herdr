@@ -72,7 +72,7 @@ jobs:
         with:
           name: manifest
           path: ${{ runner.temp }}/out/release-manifest.json
-          retention-days: 1
+          retention-days: 7   # the sign job waits for an approval; v0.1.0 lost its artifact after 1 day
           if-no-files-found: error
 
   sign:
@@ -105,7 +105,7 @@ jobs:
         with:
           name: signature
           path: ${{ runner.temp }}/out/release-manifest.sigstore.json
-          retention-days: 1
+          retention-days: 7   # the sign job waits for an approval; v0.1.0 lost its artifact after 1 day
           if-no-files-found: error
 
   publish:
