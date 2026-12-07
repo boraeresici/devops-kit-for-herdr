@@ -53,7 +53,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9_@+][A-Za-z0-9._@+-]{0,254}|\.[A-Za-z0-9_@+][A-
 MAX_DEPTH = 32
 
 
-def walk(repo: str) -> dict[str, str]:
+def walk(repo: str, skip_git: bool = True) -> dict[str, str]:
     """Entries of every file under repo except the top-level .git, keyed by '/'-joined path.
 
     Refused (S3.2 round 2): symlinks (their targets would not be covered), names outside
@@ -71,7 +71,7 @@ def walk(repo: str) -> dict[str, str]:
             raise ManifestError(f"cannot list {ascii(rel or '.')}: {e.strerror}")
         folded: set[str] = set()
         for name in names:
-            if not rel and name == ".git":
+            if skip_git and not rel and name == ".git":
                 continue
             r = f"{rel}/{name}" if rel else name
             if not NAME_RE.fullmatch(name) or name.endswith(".") or name.lower() == ".git":

@@ -311,6 +311,29 @@ def default_state_dir() -> str:
     return os.path.join(base, "hdk")
 
 
+def read_verified(repo: str, files: dict, rel: str, limit: int = 4 * 1024 * 1024) -> bytes:
+    """A file of a verified checkout, read once without following links and checked against
+    its signed sha256 (for files used after verify(): Fable S3.3 #2)."""
+    want = files.get(rel)
+    if not isinstance(want, str):
+        raise Refused(f"{shown(rel)} is not part of the signed release")
+    fd = os.open(os.path.join(repo, *rel.split("/")), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused(f"{shown(rel)} is not a regular file")
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > limit or not want.endswith(":" + hashlib.sha256(data).hexdigest()):
+        raise Refused(f"{shown(rel)} changed after verification")
+    return data
+
+
 def pinned_cosign() -> str:
     tools = os.environ.get("HDK_TOOLS") or os.path.join(os.path.expanduser("~"), ".local", "share", "hdk")
     return os.path.join(tools, "cosign", "bin", "cosign")
@@ -343,7 +366,7 @@ def check_fresh(doc: dict, allow_stale: bool) -> None:
 
 def verify(repo: str, manifest_path: str, bundle: str, cosign: str, state_dir: str,
            expect_release: str | None = None, allow_stale: bool = False,
-           _test_extra: list[str] | None = None) -> dict:
+           _test_extra: list[str] | None = None, record: bool = True) -> dict:
     repo = os.path.abspath(repo)
     mraw, manifest = read_json_file(manifest_path, MAX_MANIFEST_BYTES, "release manifest")
     try:
@@ -366,11 +389,14 @@ def verify(repo: str, manifest_path: str, bundle: str, cosign: str, state_dir: s
     try:
         st = load_state(state_dir)
         check_rollback(st, release, manifest_sha)
-        save_state(state_dir, st, release, manifest_sha)
+        if record:  # install.py --dry-run checks rollback but records nothing
+            save_state(state_dir, st, release, manifest_sha)
     finally:
         os.close(fd)
     return {"release": release, "commit": commit, "skills": len(lock.get("skills", [])),
-            "files": len(manifest["files"]), "manifest_sha256": manifest_sha}
+            "files": len(manifest["files"]), "manifest_sha256": manifest_sha,
+            "lock": lock,  # the verified lock as parsed, for install.py (no second read)
+            "manifest_files": dict(manifest["files"])}  # signed sha256 of every file, for read_verified()
 
 
 def main(argv: list[str]) -> int:

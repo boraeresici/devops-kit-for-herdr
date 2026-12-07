@@ -137,6 +137,16 @@ class TestSignatureArgs(Base):
         with open(self.log + ".env") as f:
             self.assertNotIn("SIGSTORE_ROOT_FILE", f.read())
 
+    def test_cli_summary_line(self):  # Fable S3.3 round 2 N2
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = v.main(["--repo", self.repo, "--manifest", self.manifest, "--bundle", self.bundle,
+                         "--cosign", self.cosign, "--state-dir", self.state, "--expect-release", "0.2.0"])
+        self.assertEqual(rc, 0)
+        self.assertRegex(out.getvalue(), r"verify: OK release 0\.2\.0 \(commit 111111111111, \d+ files, 1 skills\)")
+
     def test_bad_signature_refused_and_state_untouched(self):
         self.write_abs(self.log + ".rc", "1")
         self.refused("signature does not verify")

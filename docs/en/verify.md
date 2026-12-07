@@ -55,11 +55,45 @@ Keep the two downloaded files **outside** the clone: any file that is not in the
 run git commands in the clone (its `.git` folder is not covered by the signature); upgrade with
 a fresh clone.
 
+## Install
+
+After the first manual check, install profiles with the installer. It runs the same
+verification itself before copying anything. It needs the venv from above (jsonschema and
+the pinned packages from `requirements-ci.txt`) and an initialised skillshare (`skillshare init`):
+
+```sh
+~/.local/share/hdk/venv/bin/python -E -B hdk/scripts/install.py --profile core \
+  --expect-release "$V" --skillshare "$(command -v skillshare)" \
+  --manifest ~/hdk-release/release-manifest.json \
+  --bundle ~/hdk-release/release-manifest.sigstore.json
+skillshare sync
+```
+
+- Skills land in your global skillshare source (the folder `skillshare status --global` reports)
+  under `hdk_devops/<id>`, each with `LICENSE.hdk` (upstream copyright line and licence text)
+  and `HDK-PROVENANCE.txt`.
+- A skill already at `hdk_devops/<id>` is replaced only if it is exactly what hdk installed
+  there; anything you changed or added by hand stops the installer. skillshare's own security
+  audit runs on every install and replace (the installer never passes `--force`); if it blocks,
+  the previous version is put back.
+- `--dry-run` verifies and prints the plan without recording or installing anything.
+- The installer copies each skill to a private folder inside `~/.local/state/hdk/`, checks it
+  against the signed content hash, installs from that copy and compares the result; the copy
+  is deleted, so `skillshare update` cannot reinstall these skills. **Do not use
+  `skillshare install`, `update` or the skillshare UI on `hdk_devops/` skills**: they bypass the
+  signed pipeline. The only update path is a newer verified release.
+- If an install stops halfway, already installed skills are recorded. Whatever skillshare left
+  for a failed one is moved to `~/.local/state/hdk/rejected-*`, and on a failed upgrade the
+  previous version is put back. Remove `rejected-*` and `replaced-*` leftovers there by hand
+  after reading the message.
+- `skillshare check` reports "local source not found" for `hdk_devops/` skills. That is
+  expected: their install copy is deleted on purpose.
+
 ## Upgrades
 
-Make a fresh clone of the new tag and run the verifier you already trust (from the release you
-verified before) against it: `old/scripts/verify.sh --repo new --expect-release X.Y.Z
---manifest … --bundle …`.
+Make a fresh clone of the new tag and run the installer you already trust (from the release you
+verified before) against it: `old/scripts/install.py --repo new --profile … --expect-release
+X.Y.Z --manifest … --bundle …`. It verifies the new release first.
 
 ## What is refused
 
