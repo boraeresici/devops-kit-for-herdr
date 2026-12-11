@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Bora Eresici
 // SPDX-License-Identifier: Apache-2.0
 //
-// S0.3 spike: a generic, read-only list widget for one hdk collector state file.
-// props: { dir?: "~/.config/hdk/state", state: "<source>.json", title?: string }
+// S6.2 hardened generic, read-only widget for one hdk collector state file.
+// props: { state: "<source>.json", title?: string, kind?: "list"|"metric"|"status" }
+// Directory is fixed to ~/.config/hdk/state (THREAT_MODEL Action #12: no arbitrary dir prop).
 // Watches the folder, re-reads on change (plus a slow poll as fallback), validates
-// fail-closed and renders text as plain text. No clicks, links or actions yet.
+// fail-closed and renders text as plain text. No exec, fetch, or file writes.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -12,17 +13,16 @@ import { props, home, readTextFile, watchFolder, theme } from "herdr";
 import { parseState, age, clean } from "./validate.js";
 
 const STATE_FILE = /^[a-z0-9][a-z0-9_-]{0,40}\.json$/;
+const KINDS = ["list", "metric", "status"];
 const POLL_MS = 15000;
 
 function config() {
   const p = props() || {};
-  let dir = typeof p.dir === "string" && p.dir ? p.dir : "~/.config/hdk/state";
-  if (dir === "~" || dir.startsWith("~/")) dir = home() + dir.slice(1);
+  const dir = home() + "/.config/hdk/state";
   const state = typeof p.state === "string" ? p.state : "";
-  // Only a folder named "state" inside the home folder, with no "." or ".." segments.
-  const segs = dir.replace(/\/+$/, "").split("/");
-  const ok = dir.startsWith(home() + "/") && segs.at(-1) === "state" && !segs.some((x) => x === "." || x === "..") && STATE_FILE.test(state);
-  return { dir: dir.replace(/\/+$/, ""), state, ok, title: typeof p.title === "string" ? p.title.slice(0, 60) : null };
+  const kind = typeof p.kind === "string" && KINDS.includes(p.kind) ? p.kind : "list";
+  const ok = STATE_FILE.test(state);
+  return { dir, state, kind, ok, title: typeof p.title === "string" ? p.title.slice(0, 60) : null };
 }
 
 const DOT = { ok: "green", warn: "yellow", error: "red", unknown: "dim", auth_expired: "yellow", unreachable: "red" };

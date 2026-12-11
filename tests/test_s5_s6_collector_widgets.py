@@ -1,0 +1,194 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for Phase 3 / S5-S6: collector core, sources (vps-sec, ssh, github, sentry),
+widget.yaml schema compliance, and hdk CLI widget management."""
+import datetime as dt
+import glob
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, ".."))
+sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+
+from jsonschema import Draft202012Validator  # noqa: E402
+from cli import hdk_cli  # noqa: E402
+from collector import core as col  # noqa: E402
+from collector.sources import github_actions, sentry, ssh_host, vps_sec  # noqa: E402
+import setup as stp  # noqa: E402
+
+NOW = dt.datetime(2026, 12, 11, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def _state_validator():
+    with open(os.path.join(REPO, "schemas", "state.schema.json"), encoding="utf-8") as f:
+        return Draft202012Validator(json.load(f))
+
+
+class TestCollectorCore(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hdk-col-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.validator = _state_validator()
+
+    def test_sanitizer_strips_bidi_control_secrets_and_matches_schema(self):
+        dirty = "Deploy\x1b[31m\u202e evil\nwith token ghp_" + "X" * 30 + " and user@example.com ⚠️"
+        cleaned = col.clean_text(dirty, 200)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\u202e", cleaned)
+        self.assertNotIn("\n", cleaned)
+        self.assertNotIn("X" * 30, cleaned)
+        self.assertNotIn("user@example.com", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+        self.assertIn("⚠️", cleaned)
+
+        doc = col.build_state("ci", "ok", [
+            {"id": "dup", "title": dirty, "status": "ok"},
+            {"id": "dup", "title": "second", "status": "warn"},
+        ], now=NOW)
+        self.assertEqual(list(self.validator.iter_errors(doc)), [])
+        self.assertEqual(len({it["id"] for it in doc["items"]}), 2)
+
+    def test_atomic_write_and_permissions(self):
+        sdir = os.path.join(self.tmp, "state")
+        doc = col.build_state("vps-sec", "ok", [], now=NOW)
+        out = col.write_state(sdir, doc)
+        self.assertEqual(os.stat(sdir).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
+
+    def test_http_egress_refuses_non_allowlisted_host_and_redirects(self):
+        with self.assertRaises(col.CollectorError):
+            col.http_get_json("https://evil.example/api", allowed_hosts={"api.github.com"})
+        with self.assertRaises(col.CollectorError):
+            col.http_get_json("http://api.github.com/repos", allowed_hosts={"api.github.com"})
+
+        class _RedirectConn:
+            def request(self, *a, **kw):
+                pass
+            def getresponse(self):
+                class R:
+                    status = 302
+                    def read(self, n):
+                        return b""
+                return R()
+            def close(self):
+                pass
+
+        with self.assertRaises(col.CollectorError) as cm:
+            col.http_get_json("https://api.github.com/x", allowed_hosts={"api.github.com"},
+                              _connect=lambda h, p, t: _RedirectConn())
+        self.assertIn("redirect", str(cm.exception))
+
+
+class TestSources(unittest.TestCase):
+    def setUp(self):
+        self.validator = _state_validator()
+        self.inv = {
+            "environments": [{"name": "prod", "servers": [{"name": "app-vps-prod", "ssh_host": "app-vps-prod"}]}],
+            "sources": {
+                "github_actions": {"repos": ["boraeresici/devops-kit-for-herdr"]},
+                "sentry": {"org": "my-org", "projects": ["api"]},
+            },
+        }
+
+    def test_vps_sec_fresh_and_stale_contract(self):
+        fresh_payload = {
+            "schema_version": 1,
+            "node": "app-vps-prod",
+            "generated_at": "2026-12-11T11:58:00Z",
+            "ttl_seconds": 600,
+            "overall_status": "ok",
+            "checks": {
+                "public_ports": {"status": "ok", "unexpected_listeners": 0},
+                "ufw_and_docker_user": {"status": "ok", "ufw_active": True, "docker_user_guarded": True},
+                "ssh_hardening": {"status": "ok", "root_public_login": False},
+                "os_security_updates": {"status": "ok", "pending_security_packages": 0},
+                "dms_heartbeat": {"status": "ok", "last_ping_at": "2026-12-11T11:58:00Z"},
+            },
+            "alerts": [],
+        }
+        doc = vps_sec.collect(self.inv, fetcher=lambda h: fresh_payload, now=NOW)
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual(list(self.validator.iter_errors(doc)), [])
+
+        # Stale (> ttl_seconds) must NEVER report "ok" (CONTRACTS.md §2).
+        stale_payload = dict(fresh_payload, generated_at="2026-12-11T11:00:00Z")
+        doc_stale = vps_sec.collect(self.inv, fetcher=lambda h: stale_payload, now=NOW)
+        self.assertEqual(doc_stale["status"], "warn")
+        self.assertEqual(list(self.validator.iter_errors(doc_stale)), [])
+
+    def test_ssh_host_source(self):
+        def fake_run(host, cmd):
+            if cmd == "uptime":
+                return "up 5 days"
+            if cmd == "df":
+                return "Filesystem 1B-blocks Used Avail Capacity Mounted on\n/dev/vda1 100 85 15 85% /\n"
+            if cmd == "systemctl-failed":
+                return ""
+            return ""
+        doc = ssh_host.collect(self.inv, runner=fake_run, now=NOW)
+        self.assertEqual(doc["status"], "warn")
+        self.assertEqual(list(self.validator.iter_errors(doc)), [])
+
+    def test_github_actions_and_sentry_sources(self):
+        gh_resp = {"workflow_runs": [
+            {"id": 42, "name": "ci", "head_branch": "main", "status": "completed",
+             "conclusion": "success", "updated_at": "2026-12-11T11:55:00Z",
+             "html_url": "https://github.com/boraeresici/devops-kit-for-herdr/actions/runs/42"}
+        ]}
+        doc_gh = github_actions.collect(self.inv, token="tok", http_get=lambda *a, **k: gh_resp, now=NOW)
+        self.assertEqual(doc_gh["status"], "ok")
+        self.assertEqual(list(self.validator.iter_errors(doc_gh)), [])
+
+        sentry_resp = [{"id": "1", "shortId": "API-12", "level": "error", "count": "7",
+                        "title": "ZeroDivisionError for alice@example.com",
+                        "lastSeen": "2026-12-11T11:59:00Z", "permalink": "https://sentry.io/issues/1/"}]
+        doc_se = sentry.collect(self.inv, token="tok", http_get=lambda *a, **k: sentry_resp, now=NOW)
+        self.assertEqual(doc_se["status"], "error")
+        self.assertNotIn("alice@example.com", doc_se["items"][0]["title"])
+        self.assertEqual(list(self.validator.iter_errors(doc_se)), [])
+
+
+class TestWidgetsAndCli(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hdk-cli-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg = os.path.join(self.tmp, "config")
+        self.state = os.path.join(self.tmp, "state")
+
+    def test_all_shipped_widgets_add_list_remove(self):
+        files = sorted(glob.glob(os.path.join(REPO, "widgets", "generic", "*.yaml")))
+        self.assertGreaterEqual(len(files), 4)
+        for wf in files:
+            entry = hdk_cli.widget_add(self.cfg, wf, REPO)
+            self.assertEqual(len(entry["sha256"]), 64)
+        listed = hdk_cli.widget_list(self.cfg)
+        self.assertEqual(len(listed), len(files))
+        hdk_cli.widget_remove(self.cfg, "vps-sec")
+        self.assertEqual(len(hdk_cli.widget_list(self.cfg)), len(files) - 1)
+
+    def test_widget_rejects_skill_not_in_lock(self):
+        bad_w = os.path.join(self.tmp, "bad.yaml")
+        with open(bad_w, "w", encoding="utf-8") as f:
+            f.write("schema: 1\nid: bad\ntitle: Bad\nkind: list\nstate: ci.json\non_click: item_action\nallowed_skills:\n  - nonexistent-skill\n")
+        with self.assertRaises(hdk_cli.CliError) as cm:
+            hdk_cli.widget_add(self.cfg, bad_w, REPO)
+        self.assertIn("library.lock", str(cm.exception))
+
+    def test_doctor_checks_inventory_approval(self):
+        stp.setup(self.cfg, self.state, REPO)
+        out_dir = os.path.join(self.cfg, "state")
+        self.assertEqual(col.doctor(self.cfg, self.state, out_dir), [])
+        with open(os.path.join(self.cfg, "inventory.yaml"), "a", encoding="utf-8") as f:
+            f.write("\n# tampered\n")
+        probs = col.doctor(self.cfg, self.state, out_dir)
+        self.assertTrue(any("changed since last approval" in p for p in probs))
+
+
+if __name__ == "__main__":
+    unittest.main()

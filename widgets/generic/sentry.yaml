@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+schema: 1
+id: sentry
+title: Sentry Errors
+kind: list
+state: sentry.json
+min_state_version: 1
+on_click: none
+refresh: watch

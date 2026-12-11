@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+schema: 1
+id: vps-sec
+title: VPS Security (vps-sec)
+kind: status
+state: vps-sec.json
+min_state_version: 1
+on_click: none
+refresh: watch

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+schema: 1
+id: servers
+title: Servers (SSH)
+kind: metric
+state: servers.json
+min_state_version: 1
+on_click: none
+refresh: watch

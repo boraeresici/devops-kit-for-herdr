@@ -2,10 +2,28 @@
   "place": "none",
   "palette": [
     {
-      "title": "hdk: state spike (demo)",
+      "title": "hdk: VPS Security (vps-sec)",
       "command": "tab.new",
-      "args": { "mod": "hdk-state", "props": { "dir": "~/Projects/herdr-devops/local/state", "state": "demo.json" } },
-      "words": "devops hdk state widget spike"
+      "args": { "mod": "hdk-state", "props": { "state": "vps-sec.json", "title": "VPS Security", "kind": "status" } },
+      "words": "devops hdk vps sec security status"
+    },
+    {
+      "title": "hdk: Servers (SSH)",
+      "command": "tab.new",
+      "args": { "mod": "hdk-state", "props": { "state": "servers.json", "title": "Servers", "kind": "metric" } },
+      "words": "devops hdk servers ssh disk systemd"
+    },
+    {
+      "title": "hdk: GitHub Actions (CI)",
+      "command": "tab.new",
+      "args": { "mod": "hdk-state", "props": { "state": "github-actions.json", "title": "GitHub Actions", "kind": "list" } },
+      "words": "devops hdk ci github actions workflow"
+    },
+    {
+      "title": "hdk: Sentry Errors",
+      "command": "tab.new",
+      "args": { "mod": "hdk-state", "props": { "state": "sentry.json", "title": "Sentry", "kind": "list" } },
+      "words": "devops hdk sentry errors issues"
     }
   ]
 }
