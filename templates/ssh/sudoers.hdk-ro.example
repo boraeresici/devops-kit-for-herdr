@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example /etc/sudoers.d/hdk-ro (validate with `visudo -cf` before installing).
+# Principle: hdk-ro (or `sec-auditor` in herdr-vps-stack) is strictly read-only.
+# NEVER add this user to the `docker` group (root-equivalent).
+# Prefer forced commands in authorized_keys (hdk-ro-collector.sh) over sudo where possible.
+
+Defaults:hdk-ro !requiretty, env_reset, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults:hdk-ro logfile="/var/log/sudo-hdk.log"
+
+# Only if you explicitly need container list status without a read-only docker-socket-proxy:
+# hdk-ro ALL=(root) NOPASSWD: /usr/bin/docker ps --format {{.Names}}\t{{.Status}}

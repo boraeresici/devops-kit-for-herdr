@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example ~/.ssh/config snippet for hdk two-identity model (S4.4, DECISIONS D1).
+# Aligns with herdr-vps-stack: `sec-auditor` == hdk-ro, `ops-agent` == hdk-rw.
+
+# 1. Read-only identity (collector + read-only agent triage)
+Host app-vps-prod-ro
+    HostName app-vps-prod
+    User sec-auditor
+    IdentityFile ~/.ssh/id_ed25519_hdk_ro
+    IdentitiesOnly yes
+    ForwardAgent no
+    StrictHostKeyChecking yes
+    BatchMode yes
+
+# 2. Hardware-backed write identity (human-approved prod actions only, D1)
+# Generate with: ssh-keygen -t ed25519-sk -O resident -O verify-required -f ~/.ssh/id_ed25519_sk_prod
+# NEVER add this key to ssh-agent; every prod write requires physical touch + PIN.
+Host app-vps-prod-rw
+    HostName app-vps-prod
+    User ops-agent
+    IdentityFile ~/.ssh/id_ed25519_sk_prod
+    IdentitiesOnly yes
+    AddKeysToAgent no
+    ForwardAgent no
+    StrictHostKeyChecking yes

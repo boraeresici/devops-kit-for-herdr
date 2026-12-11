@@ -1,0 +1,38 @@
+{
+  "_comment": "Merge into ~/.claude/settings.json (S4.3). Replace <HDK_REPO> with your verified clone path.",
+  "permissions": {
+    "deny": [
+      "Read(~/.ssh/id_*)",
+      "Read(~/.config/sops/**)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Write(~/.config/hdk/**)",
+      "Edit(~/.config/hdk/**)",
+      "Write(~/.local/state/hdk/**)",
+      "Edit(~/.local/state/hdk/**)",
+      "Write(~/.claude/settings*.json)",
+      "Edit(~/.claude/settings*.json)",
+      "Bash(security find-generic-password*)",
+      "Bash(security find-internet-password*)",
+      "Bash(secret-tool lookup*)",
+      "Bash(rm -rf*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(ssh *hdk-rw@*)",
+      "Bash(ssh *ops-agent@*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -E -B <HDK_REPO>/scripts/hdk_pretool_hook.py"
+          }
+        ]
+      }
+    ]
+  }
+}
