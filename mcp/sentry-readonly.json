@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "sentry-readonly",
+  "description": "Pinned read-only Sentry MCP server for error triage (S7.1). Tokens come from OS keychain via scripts/secrets.",
+  "upstream": {
+    "repo": "https://github.com/getsentry/sentry-mcp",
+    "version": "pinned-in-install",
+    "license": "Apache-2.0"
+  },
+  "scope": "ro",
+  "command": "<HDK_REPO>/scripts/secrets",
+  "args": [
+    "exec",
+    "--source", "sentry",
+    "--host", "sentry.io",
+    "--env", "SENTRY_ACCESS_TOKEN=token",
+    "--",
+    "sentry-mcp",
+    "--read-only"
+  ],
+  "allowed_tools": [
+    "list_organizations",
+    "list_projects",
+    "list_issues",
+    "get_issue_details",
+    "list_issue_events"
+  ],
+  "denied_tool_patterns": [
+    "update_*",
+    "resolve_*",
+    "delete_*",
+    "create_*"
+  ]
+}

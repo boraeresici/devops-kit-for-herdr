@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "id": "github-readonly",
+  "description": "Pinned read-only GitHub MCP server for CI/PR/issue triage (S7.1). Tokens come from OS keychain via scripts/secrets.",
+  "upstream": {
+    "repo": "https://github.com/github/github-mcp-server",
+    "version": "pinned-in-install",
+    "license": "MIT"
+  },
+  "scope": "ro",
+  "command": "<HDK_REPO>/scripts/secrets",
+  "args": [
+    "exec",
+    "--source", "github",
+    "--host", "api.github.com",
+    "--env", "GITHUB_PERSONAL_ACCESS_TOKEN=token",
+    "--",
+    "github-mcp-server",
+    "stdio",
+    "--read-only"
+  ],
+  "allowed_tools": [
+    "get_issue",
+    "list_issues",
+    "get_pull_request",
+    "list_pull_requests",
+    "list_workflow_runs",
+    "get_workflow_run",
+    "list_workflow_jobs"
+  ],
+  "denied_tool_patterns": [
+    "create_*",
+    "update_*",
+    "delete_*",
+    "merge_*",
+    "push_*",
+    "trigger_*",
+    "rerun_*"
+  ]
+}
