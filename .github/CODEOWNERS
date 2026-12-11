@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Bora Eresici
+# SPDX-License-Identifier: Apache-2.0
+# Security-critical paths (THREAT_MODEL §4 #1): require maintainer review.
+/.github/ @boraeresici
+/scripts/ci/ @boraeresici
+/schemas/ @boraeresici
+/library.lock @boraeresici
+/scripts/verify.py @boraeresici
+/scripts/install.py @boraeresici
+/scripts/promote.py @boraeresici
+/scripts/decide.py @boraeresici
+/scripts/policy.json @boraeresici
+/scripts/pins.json @boraeresici

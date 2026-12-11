@@ -187,12 +187,27 @@ class TestInstall(Base):
         self.assertFalse(ins.NOTICE_FILE.fullmatch("notice-board.md"))
 
     def test_apache_without_notice_refused(self):
-        skill = {"path": "library/core/demo", "license": "Apache-2.0", "upstream": {}, "content_hash": "x"}
+        skill = {"id": "demo", "path": "library/core/demo", "license": "Apache-2.0",
+                 "upstream": {"repo": "https://github.com/acme/demo", "commit": "a" * 40, "path": "demo"},
+                 "content_hash": "x"}
         d = os.path.join(self.tmp, "apache")
         os.makedirs(d)
         with self.assertRaises(ins.InstallError) as cm:
             ins.add_license(skill, d, {}, {})
         self.assertIn("NOTICE", str(cm.exception))
+        # With signed upstream notice_text, LICENSE.hdk + NOTICE.hdk + HDK-PROVENANCE.txt are written.
+        ins.add_license(skill, d, {"library/core/demo": "Copyright 2026 Acme"},
+                        {"Apache-2.0": "Apache License 2.0"}, notice_text="Upstream attribution\n")
+        self.assertTrue(os.path.isfile(os.path.join(d, "LICENSE.hdk")))
+        self.assertEqual(open(os.path.join(d, "NOTICE.hdk")).read(), "Upstream attribution\n")
+        # With the no-upstream-notice marker, NOTICE.hdk is omitted and install succeeds.
+        d2 = os.path.join(self.tmp, "apache2")
+        os.makedirs(d2)
+        ins.add_license(skill, d2, {"library/core/demo": "Copyright 2026 Acme"},
+                        {"Apache-2.0": "Apache License 2.0"},
+                        notice_text="# No upstream NOTICE file in https://github.com/acme/demo\n")
+        self.assertTrue(os.path.isfile(os.path.join(d2, "LICENSE.hdk")))
+        self.assertFalse(os.path.exists(os.path.join(d2, "NOTICE.hdk")))
 
 
 @unittest.skipUnless(os.path.exists(REAL_SKILLSHARE), "pinned skillshare not installed")

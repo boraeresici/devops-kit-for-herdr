@@ -264,6 +264,27 @@ class FailClosed(Base):
                 self.assertEqual(rc, 1, err)
                 self.assertFalse(os.path.exists(self.dest()))
 
+    def test_apache_notice_handling(self):
+        with open(os.path.join(self.root, "LICENSES", "Apache-2.0.txt"), "w") as f:
+            f.write("Apache License\nVersion 2.0\n")
+        self.fetch["license"] = "Apache-2.0"
+        self.decision["license"] = "Apache-2.0"
+        err = self.assertRefused()
+        self.assertIn("NOTICE", err)
+        notice_src = os.path.join(self.tmp, "UPSTREAM_NOTICE")
+        with open(notice_src, "w") as f:
+            f.write("Acme Cloud Tools\nCopyright 2026 Acme\n")
+        rc, _, err = self.run_p(extra=("--upstream-notice", notice_src))
+        self.assertEqual(rc, 0, err)
+        npath = os.path.join(self.root, "notices", "docker-build.txt")
+        self.assertTrue(os.path.isfile(npath))
+        self.assertIn("Acme Cloud Tools", open(npath).read())
+        self.assertIn('path = "notices/docker-build.txt"', open(os.path.join(self.root, "REUSE.toml")).read())
+        # --no-upstream-notice replaces it with a marker
+        rc, _, err = self.run_p(extra=("--replace", "--no-upstream-notice"))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("# No upstream NOTICE file", open(npath).read())
+
 
 if __name__ == "__main__":
     unittest.main()

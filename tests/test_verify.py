@@ -315,9 +315,18 @@ class TestRollback(Base):
         self.refused("chmod 700")
 
     def test_stale_release(self):
-        self.publish(dict(self.lock, generated_at="2020-01-01T00:00:00Z"))
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc)
+        d45 = (now - dt.timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        d95 = (now - dt.timedelta(days=95)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.publish(dict(self.lock, generated_at=d45))
+        r = self.run_verify()
+        self.assertIsNotNone(r["stale_warning"])
+        self.assertIn("days old", r["stale_warning"])
+        self.publish(dict(self.lock, release="0.2.1", generated_at=d95))
         self.refused("days old")
-        self.run_verify(allow_stale=True)
+        r2 = self.run_verify(allow_stale=True)
+        self.assertIsNotNone(r2["stale_warning"])
 
 
 REQUIRE_REAL = os.environ.get("HDK_REQUIRE_REAL_COSIGN") == "1"  # CI: a skip would hide a gap
@@ -355,6 +364,55 @@ class TestRealCosignIdentity(Base):
                     self.check(**w)
                 self.assertIn("signature does not verify", str(cm.exception))
         self.assertFalse(os.path.exists(v.state_path(self.state)))
+
+
+class TestInstalledAudit(Base):
+    """S3.4: verify --installed detects yanked, tampered, untracked, and below-min-release skills."""
+
+    def _seed_installed(self, sid="demo", release="0.2.0", content_hash=None, extra_file=None):
+        os.makedirs(self.state, mode=0o700, exist_ok=True)
+        source = os.path.join(self.tmp, "ss-source")
+        dest = os.path.join(source, "hdk_devops", sid)
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "SKILL.md"), "w") as f:
+            f.write("# Demo\n")
+        if extra_file:
+            with open(os.path.join(dest, extra_file), "w") as f:
+                f.write("extra\n")
+        dig = v._folder_digest(dest)
+        rec = {sid: {"release": release, "content_hash": content_hash or self.lock["skills"][0]["content_hash"],
+                     "profile": "core", "source": source, "digest": dig}}
+        with open(os.path.join(self.state, "installed.json"), "w") as f:
+            json.dump(rec, f)
+        return source, dest
+
+    def test_clean_installed_passes(self):
+        self._seed_installed()
+        self.assertEqual(v.verify_installed(self.state, self.lock), [])
+
+    def test_yanked_detected_and_quarantined(self):
+        h = self.lock["skills"][0]["content_hash"]
+        _, dest = self._seed_installed(content_hash=h)
+        lock = dict(self.lock, skills=[], yanked=[{"content_hash": h, "reason": "compromised", "yanked_at": "2026-12-11T00:00:00Z"}])
+        findings = v.verify_installed(self.state, lock)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["kind"], "YANKED")
+        self.assertTrue(os.path.isdir(dest))
+        findings2 = v.verify_installed(self.state, lock, quarantine_yanked=True)
+        self.assertEqual(findings2[0]["kind"], "YANKED")
+        self.assertIn("quarantined", findings2[0]["detail"])
+        self.assertFalse(os.path.exists(dest))
+        with open(os.path.join(self.state, "installed.json")) as f:
+            self.assertEqual(json.load(f), {})
+
+    def test_tampered_and_untracked_and_min_release(self):
+        source, dest = self._seed_installed(release="0.1.0")
+        with open(os.path.join(dest, "SKILL.md"), "w") as f:
+            f.write("# Tampered\n")
+        os.makedirs(os.path.join(source, "hdk_devops", "rogue"))
+        lock = dict(self.lock, min_release="0.2.0")
+        kinds = {f["kind"] for f in v.verify_installed(self.state, lock)}
+        self.assertEqual(kinds, {"TAMPERED", "UNTRACKED", "BELOW_MIN_RELEASE"})
 
 
 if __name__ == "__main__":

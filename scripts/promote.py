@@ -35,6 +35,9 @@ import decide as dc  # noqa: E402
 
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
 HASH_RE = re.compile(r"sha256-tree-v1:[0-9a-f]{64}")
+NOTICE_FILE_RE = re.compile(r"notice(?:\.(?:txt|md|rst))?", re.I)
+NO_NOTICE_PREFIX = "# No upstream NOTICE file"
+MAX_NOTICE_BYTES = 256 * 1024
 BAD_REVIEWER = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
 BEGIN = "# BEGIN hdk library (managed by scripts/promote.py)"
 END = "# END hdk library"
@@ -250,24 +253,50 @@ def new_notices(text: str | None, path: str, row: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def new_reuse(text: str | None, path: str, lic: str, copyright_: str) -> str:
+def new_reuse(text: str | None, path: str, lic: str, copyright_: str, *, extra_path: str | None = None) -> str:
     text = "version = 1\n" if text is None else text
     q = lambda s: json.dumps(s)  # noqa: E731  (JSON strings are valid TOML basic strings)
-    block = (f"[[annotations]]\npath = {q(path + '/**')}\nprecedence = \"override\"\n"
-             f"SPDX-FileCopyrightText = {q(copyright_)}\nSPDX-License-Identifier = {q(lic)}\n")
+    def mkblock(p: str) -> str:
+        return (f"[[annotations]]\npath = {q(p)}\nprecedence = \"override\"\n"
+                f"SPDX-FileCopyrightText = {q(copyright_)}\nSPDX-License-Identifier = {q(lic)}\n")
     b, e = text.find(BEGIN), text.find(END)
     if (b < 0) != (e < 0) or (b >= 0 and e < b):
         fail("REUSE.toml has a broken managed section")
+    entries = {path + "/**": mkblock(path + "/**")}
+    if extra_path:
+        entries[extra_path] = mkblock(extra_path)
     if b < 0:
-        return text.rstrip("\n") + f"\n\n{BEGIN}\n{block}{END}\n"
+        body_out = "\n".join(entries[k] for k in sorted(entries))
+        return text.rstrip("\n") + f"\n\n{BEGIN}\n{body_out}{END}\n"
     body = text[b + len(BEGIN):e]
     blocks = {}
     for chunk in re.split(r"(?m)^(?=\[\[annotations\]\])", body):
         m = re.search(r'(?m)^path = "([^"\n]*)"', chunk)
         if m:
             blocks[m.group(1)] = chunk.strip("\n") + "\n"
-    blocks[path + "/**"] = block
+    blocks.update(entries)
     return text[:b] + BEGIN + "\n" + "\n".join(blocks[k] for k in sorted(blocks)) + END + text[e + len(END):]
+
+
+def read_upstream_notice(path: str) -> str:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        fail("upstream NOTICE file not found")
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_NOTICE_BYTES:
+        fail("upstream NOTICE must be a regular file of at most 256 KiB")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        raw = f.read(MAX_NOTICE_BYTES + 1)
+    if len(raw) > MAX_NOTICE_BYTES:
+        fail("upstream NOTICE is too large")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        fail("upstream NOTICE must be valid UTF-8")
+    if not text.strip():
+        fail("upstream NOTICE file is empty")
+    return text.rstrip("\n") + "\n"
 
 
 def promote(a) -> str:
@@ -294,6 +323,24 @@ def promote(a) -> str:
     if not os.path.isfile(os.path.join(root, "LICENSES", f"{fetch['license']}.txt")):
         # The skill folder stays the exact approved tree, so the licence text lives in LICENSES/.
         fail(f"LICENSES/{fetch['license']}.txt is missing (add it with: reuse download {fetch['license']})")
+    src = os.path.join(str(fetch.get("dest")), *a.path.split("/"))
+    own_notice = os.path.isdir(src) and any(
+        NOTICE_FILE_RE.fullmatch(n) and os.path.isfile(os.path.join(src, n)) for n in os.listdir(src)
+    )
+    up_notice = getattr(a, "upstream_notice", None)
+    no_notice = bool(getattr(a, "no_upstream_notice", False))
+    if up_notice and no_notice:
+        fail("pass either --upstream-notice or --no-upstream-notice, not both")
+    notice_rel: str | None = None
+    notice_text: str | None = None
+    if up_notice:
+        notice_rel = f"notices/{sid}.txt"
+        notice_text = read_upstream_notice(up_notice)
+    elif fetch["license"] == "Apache-2.0" and not own_notice:
+        if not no_notice:
+            fail("Apache-2.0 skill has no NOTICE file; pass --upstream-notice PATH or --no-upstream-notice")
+        notice_rel = f"notices/{sid}.txt"
+        notice_text = f"{NO_NOTICE_PREFIX} in {fetch['repo']} at {facts['commit']}\n"
     lock_p, notes_p, reuse_p = (os.path.join(root, n) for n in ("library.lock", "THIRD_PARTY_NOTICES.md", "REUSE.toml"))
     old_texts = [_read(p) for p in (lock_p, notes_p, reuse_p)]
     review = fetch.get("license_review") if isinstance(fetch.get("license_review"), list) else []
@@ -306,9 +353,8 @@ def promote(a) -> str:
     holder = clean("; ".join(lines), 300) or clean(f"upstream authors of {fetch['repo']}", 300)
     new_texts = [new_lock(old_texts[0], entry, a, now_s, validator),
                  new_notices(old_texts[1], rel, [fetch["repo"], facts["commit"][:12], fetch["license"], holder]),
-                 new_reuse(old_texts[2], rel, fetch["license"], holder)]
+                 new_reuse(old_texts[2], rel, fetch["license"], holder, extra_path=notice_rel)]
     # --- copy, verify, swap in ---
-    src = os.path.join(str(fetch.get("dest")), *a.path.split("/"))
     library = os.path.join(root, "library")
     os.makedirs(library, exist_ok=True)
     stage = tempfile.mkdtemp(prefix=".promote-", dir=library)
@@ -328,8 +374,15 @@ def promote(a) -> str:
             os.rename(dest, old_aside)
         os.rename(staged, dest)
         written = []
+        targets = [(lock_p, new_texts[0], old_texts[0]),
+                   (notes_p, new_texts[1], old_texts[1]),
+                   (reuse_p, new_texts[2], old_texts[2])]
+        if notice_rel is not None and notice_text is not None:
+            notice_p = os.path.join(root, *notice_rel.split("/"))
+            os.makedirs(os.path.dirname(notice_p), exist_ok=True)
+            targets.append((notice_p, notice_text, _read(notice_p)))
         try:
-            for p, t, old in zip((lock_p, notes_p, reuse_p), new_texts, old_texts):
+            for p, t, old in targets:
                 write_atomic(p, t)
                 written.append((p, old))
         except BaseException:
@@ -363,6 +416,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--repo-root", default=".")
     ap.add_argument("--now")
     ap.add_argument("--replace", action="store_true")
+    ap.add_argument("--upstream-notice", help="upstream repo root NOTICE file to carry into notices/<id>.txt")
+    ap.add_argument("--no-upstream-notice", action="store_true",
+                    help="confirm an Apache-2.0 upstream repo has no NOTICE file")
     a = ap.parse_args(argv)
     try:
         print(promote(a))

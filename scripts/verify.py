@@ -23,7 +23,7 @@ What is checked, in order; any failure stops with exit 1 and nothing is recorded
 4. Rollback and freshness. The newest release verified on this machine is kept in the state
    folder; an older one is refused, and so is the same release with a different manifest.
    A fresh machine has no record: pass --expect-release with the version you mean to install.
-   A release older than 180 days is refused unless --allow-stale.
+   A release older than 30 days warns; older than 90 days is refused unless --allow-stale (D5).
 
 Trust: a verify.py from an unverified checkout can lie about itself. Use one you already trust
 (from a release you verified before), or check the manifest with cosign by hand first; the
@@ -41,6 +41,7 @@ import hashlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import shutil  # noqa: E402
 import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
@@ -57,7 +58,8 @@ LOCK = "library.lock"
 MAX_LOCK_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_SEEN = 200
-STALE_DAYS = 180
+WARN_STALE_DAYS = 30
+STALE_DAYS = 90
 RELEASE_RE = re.compile(r"(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})")
 # Environment cosign gets: no SIGSTORE_*/TUF_ROOT overrides of the trust root (review #6).
 COSIGN_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
@@ -349,7 +351,7 @@ def check_lock_and_content(repo: str) -> tuple[bytes, dict]:
     return raw, doc
 
 
-def check_fresh(doc: dict, allow_stale: bool) -> None:
+def check_fresh(doc: dict, allow_stale: bool) -> str | None:
     try:
         made = dt.datetime.fromisoformat(doc["generated_at"].replace("Z", "+00:00"))
     except ValueError:
@@ -362,6 +364,9 @@ def check_fresh(doc: dict, allow_stale: bool) -> None:
     age = (now - made).days
     if age > STALE_DAYS and not allow_stale:
         raise Refused(f"release is {age} days old (limit {STALE_DAYS}); look for a newer one or pass --allow-stale")
+    if age > WARN_STALE_DAYS:
+        return f"release is {age} days old (warn after {WARN_STALE_DAYS}, limit {STALE_DAYS})"
+    return None
 
 
 def verify(repo: str, manifest_path: str, bundle: str, cosign: str, state_dir: str,
@@ -383,7 +388,7 @@ def verify(repo: str, manifest_path: str, bundle: str, cosign: str, state_dir: s
     lraw, lock = check_lock_and_content(repo)
     if hashlib.sha256(lraw).hexdigest() != manifest["lock_sha256"] or lock["release"] != release:
         raise Refused(f"{LOCK} does not belong to this signed release")
-    check_fresh(lock, allow_stale)
+    stale_warning = check_fresh(lock, allow_stale)
     manifest_sha = hashlib.sha256(mraw).hexdigest()
     fd = open_state_dir(state_dir)
     try:
@@ -395,8 +400,114 @@ def verify(repo: str, manifest_path: str, bundle: str, cosign: str, state_dir: s
         os.close(fd)
     return {"release": release, "commit": commit, "skills": len(lock.get("skills", [])),
             "files": len(manifest["files"]), "manifest_sha256": manifest_sha,
+            "stale_warning": stale_warning,
             "lock": lock,  # the verified lock as parsed, for install.py (no second read)
             "manifest_files": dict(manifest["files"])}  # signed sha256 of every file, for read_verified()
+
+
+def _folder_digest(folder: str) -> str | None:
+    try:
+        if os.path.islink(folder) or not os.path.isdir(folder):
+            return None
+        return hashlib.sha256(json.dumps(rm.walk(folder, skip_git=False), sort_keys=True).encode()).hexdigest()
+    except (OSError, rm.ManifestError, RecursionError):
+        return None
+
+
+def verify_installed(state_dir: str, lock: dict, *, quarantine_yanked: bool = False) -> list[dict]:
+    """Audit skills installed by install.py against a verified lock (S3.4).
+
+    Checks: yanked skills, releases below min_release, missing/tampered folders, and
+    untracked entries under <source>/hdk_devops/. Returns a list of findings (empty = clean).
+    """
+    fd = open_state_dir(state_dir)
+    try:
+        rec_path = os.path.join(state_dir, "installed.json")
+        if not os.path.lexists(rec_path):
+            return []
+        if os.path.islink(rec_path) or not os.path.isfile(rec_path):
+            raise Refused(f"installed record is not a regular file: {rec_path}")
+        try:
+            with open(rec_path, encoding="utf-8") as f:
+                installed = json.load(f)
+            if not isinstance(installed, dict):
+                raise ValueError
+        except (OSError, ValueError):
+            raise Refused(f"installed record is damaged: {rec_path}")
+
+        yanked = lock.get("yanked", [])
+        yanked_by_hash = {y["content_hash"]: y.get("reason", "yanked") for y in yanked if "content_hash" in y}
+        yanked_by_id = {y["id"]: y.get("reason", "yanked") for y in yanked if "id" in y and "upstream_commit" not in y}
+        min_rel = release_tuple(lock["min_release"]) if "min_release" in lock else None
+
+        findings: list[dict] = []
+        sources: set[str] = set()
+        to_drop: list[str] = []
+
+        for sid, info in sorted(installed.items()):
+            if not isinstance(info, dict):
+                findings.append({"id": sid, "kind": "DAMAGED_RECORD", "detail": "invalid entry in installed.json"})
+                continue
+            src = info.get("source")
+            if isinstance(src, str) and os.path.isabs(src):
+                sources.add(src)
+            dest = os.path.join(src, "hdk_devops", sid) if isinstance(src, str) else None
+
+            reason = yanked_by_hash.get(info.get("content_hash")) or yanked_by_id.get(sid)
+            if reason is not None:
+                moved = None
+                if quarantine_yanked and dest and os.path.lexists(dest):
+                    if os.path.islink(dest):
+                        os.unlink(dest)
+                        moved = "unlinked symlink"
+                    else:
+                        qdir = tempfile.mkdtemp(dir=state_dir, prefix=f"yanked-{shown(sid, 40)}-")
+                        target = os.path.join(qdir, sid)
+                        shutil.move(dest, target)
+                        moved = target
+                    to_drop.append(sid)
+                detail = f"yanked: {shown(reason, 120)}" + (f" (quarantined to {moved})" if moved else "")
+                findings.append({"id": sid, "kind": "YANKED", "detail": detail})
+                continue
+
+            if min_rel is not None:
+                try:
+                    if release_tuple(info.get("release")) < min_rel:
+                        findings.append({"id": sid, "kind": "BELOW_MIN_RELEASE",
+                                         "detail": f"installed from {shown(info.get('release'))}, min_release is {lock['min_release']}"})
+                except Refused:
+                    findings.append({"id": sid, "kind": "BELOW_MIN_RELEASE", "detail": "invalid release in installed.json"})
+
+            if not dest or not os.path.lexists(dest):
+                findings.append({"id": sid, "kind": "MISSING", "detail": "installed folder is missing"})
+            elif _folder_digest(dest) != info.get("digest"):
+                findings.append({"id": sid, "kind": "TAMPERED", "detail": "installed folder differs from recorded digest"})
+
+        for src in sorted(sources):
+            group_dir = os.path.join(src, "hdk_devops")
+            if os.path.isdir(group_dir) and not os.path.islink(group_dir):
+                for entry in sorted(os.listdir(group_dir)):
+                    if entry not in installed:
+                        findings.append({"id": shown(entry, 64), "kind": "UNTRACKED",
+                                         "detail": f"not recorded in installed.json under {shown(group_dir, 120)}"})
+
+        if to_drop:
+            updated = {k: v for k, v in installed.items() if k not in set(to_drop)}
+            tfd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".installed-")
+            try:
+                with os.fdopen(tfd, "w", encoding="utf-8") as f:
+                    json.dump(updated, f, indent=2, sort_keys=True)
+                    f.write("\n")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, rec_path)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+
+        return findings
+    finally:
+        os.close(fd)
 
 
 def main(argv: list[str]) -> int:
@@ -408,22 +519,29 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--cosign", help="cosign binary (default: the pinned install from install_cosign.sh)")
     ap.add_argument("--state-dir", default=default_state_dir())
     ap.add_argument("--allow-stale", action="store_true")
+    ap.add_argument("--installed", action="store_true",
+                    help="also audit installed hdk_devops skills against the verified release (S3.4)")
+    ap.add_argument("--quarantine-yanked", action="store_true",
+                    help="with --installed, move yanked skills out of skillshare into state/yanked-*")
     ap.add_argument("--ci-presign", action="store_true",
                     help="CI before signing only: lock and library/, NOT a verification of a release")
     a = ap.parse_args(argv)
     try:
         if a.ci_presign:
-            if a.manifest or a.bundle or a.expect_release or a.cosign or a.allow_stale:
+            if a.manifest or a.bundle or a.expect_release or a.cosign or a.allow_stale or a.installed or a.quarantine_yanked:
                 raise Refused("--ci-presign takes only --repo")
             _, lock = check_lock_and_content(os.path.abspath(a.repo))
             print(f"verify: CI pre-sign check passed for release {lock['release']} (this is not a "
                   "verification of a signed release)")
             return 0
+        if a.quarantine_yanked and not a.installed:
+            raise Refused("--quarantine-yanked requires --installed")
         if not (a.manifest and a.bundle):
             raise Refused("--manifest and --bundle are required (both files are on the GitHub release)")
         cosign = a.cosign or pinned_cosign()
         print(f"verify: using cosign {cosign}", file=sys.stderr)
         r = verify(a.repo, a.manifest, a.bundle, cosign, a.state_dir, a.expect_release, a.allow_stale)
+        findings = verify_installed(a.state_dir, r["lock"], quarantine_yanked=a.quarantine_yanked) if a.installed else []
     except Refused as e:
         print(f"verify: REFUSED: {e}", file=sys.stderr)
         return 1
@@ -432,9 +550,19 @@ def main(argv: list[str]) -> int:
         return 1
     print(f"verify: OK release {r['release']} (commit {r['commit'][:12]}, {r['files']} files, "
           f"{r['skills']} skills); manifest sha256 {r['manifest_sha256']}")
+    if r.get("stale_warning"):
+        print(f"verify: WARNING: {r['stale_warning']}", file=sys.stderr)
     if a.expect_release is None:
         print("verify: note: without --expect-release a fresh machine cannot detect an old release",
               file=sys.stderr)
+    if findings:
+        for item in findings:
+            print(f"verify: INSTALLED {item['kind']} {item['id']}: {item['detail']}", file=sys.stderr)
+        if a.quarantine_yanked:
+            print("verify: run `skillshare sync` to propagate removals to targets", file=sys.stderr)
+        return 1
+    if a.installed:
+        print("verify: installed skills OK")
     return 0
 
 

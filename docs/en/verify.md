@@ -107,8 +107,8 @@ X.Y.Z --manifest … --bundle …`. It verifies the new release first.
    duplicates, yanked skills, `min_release`), or does not match `library/`.
 4. **Rollback**: a release older than one already verified on this machine, or the same release
    with other contents (`~/.local/state/hdk/release-state.json`; set `XDG_STATE_HOME` to move it).
-   A fresh machine has no record, so pass `--expect-release`. Releases older than 180 days are
-   refused unless `--allow-stale`, and so are dates in the future.
+   A fresh machine has no record, so pass `--expect-release`. Releases older than 30 days warn;
+   older than 90 days are refused unless `--allow-stale`, and so are dates in the future.
 
 ## Limits
 

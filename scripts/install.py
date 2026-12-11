@@ -56,6 +56,7 @@ ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # Exact licence/notice file names only (Fable S3.3 round 2 N6): LICENSE, LICENSE.txt, NOTICE.md, ...
 LICENSE_FILE = re.compile(r"(?:un)?licen[cs]e(?:\.(?:txt|md|rst))?|copying(?:\.(?:txt|md))?", re.I)
 NOTICE_FILE = re.compile(r"notice(?:\.(?:txt|md|rst))?", re.I)
+NO_NOTICE_PREFIX = "# No upstream NOTICE file"
 # What skillshare gets from our environment: no SKILLSHARE_CONFIG or other overrides (Fable S3.3 #5).
 SKILLSHARE_ENV = ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR", "LANG", "LC_ALL", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
                   "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NO_COLOR")
@@ -108,24 +109,30 @@ def notices(data: bytes) -> dict[str, str]:
     return out
 
 
-def add_license(skill: dict, copy: str, copyrights: dict[str, str], texts: dict[str, str]) -> None:
-    """Always LICENSE.hdk (copyright line + licence text) and HDK-PROVENANCE.txt; the skill's own
-    files are left as they are."""
+def add_license(skill: dict, copy: str, copyrights: dict[str, str], texts: dict[str, str],
+                notice_text: str | None = None) -> None:
+    """Always LICENSE.hdk (copyright line + licence text), HDK-PROVENANCE.txt, and NOTICE.hdk
+    when an upstream NOTICE file is carried outside the skill folder."""
     own = {n for n in os.listdir(copy) if os.path.isfile(os.path.join(copy, n))}
-    if skill["license"] == "Apache-2.0" and not (any(LICENSE_FILE.fullmatch(n) for n in own)
-                                                 and any(NOTICE_FILE.fullmatch(n) for n in own)):
-        # An upstream NOTICE file must travel with the work (section 4(d)); promote.py does not
-        # carry one from the repository root yet, so refuse rather than redistribute without it.
-        raise InstallError(f"{skill['path']}: Apache-2.0 skill without its own LICENSE and NOTICE files")
+    has_own_notice = any(NOTICE_FILE.fullmatch(n) for n in own)
+    if skill["license"] == "Apache-2.0" and not has_own_notice and notice_text is None:
+        raise InstallError(f"{skill['path']}: Apache-2.0 skill without its own NOTICE or signed notices/<id>.txt")
     holder = copyrights.get(skill["path"], "")
     if not re.match(r"(?i)(copyright\b|\(c\)|©)", holder):
         raise InstallError(f"{skill['path']}: no copyright line in THIRD_PARTY_NOTICES.md")
     body = "\n".join(ln for ln in texts[skill["license"]].splitlines() if "<year>" not in ln and "<copyright" not in ln)
-    for name, text in (("LICENSE.hdk", f"{holder}\n\n{body.strip()}\n"),
-                       ("HDK-PROVENANCE.txt", f"Installed by hdk from a verified release.\nUpstream: "
-                        f"{skill['upstream']['repo']}\nCommit: {skill['upstream']['commit']}\nPath: "
-                        f"{skill['upstream']['path']}\nLicence: {skill['license']} (see LICENSE.hdk)\n"
-                        f"Content hash: {skill['content_hash']}\n")):
+    to_write = [
+        ("LICENSE.hdk", f"{holder}\n\n{body.strip()}\n"),
+        ("HDK-PROVENANCE.txt", f"Installed by hdk from a verified release.\nUpstream: "
+         f"{skill['upstream']['repo']}\nCommit: {skill['upstream']['commit']}\nPath: "
+         f"{skill['upstream']['path']}\nLicence: {skill['license']} (see LICENSE.hdk)\n"
+         f"Content hash: {skill['content_hash']}\n"),
+    ]
+    if notice_text is not None and not has_own_notice:
+        stripped = notice_text.strip()
+        if stripped and not stripped.startswith(NO_NOTICE_PREFIX):
+            to_write.append(("NOTICE.hdk", notice_text.rstrip("\n") + "\n"))
+    for name, text in to_write:
         if name in own:
             raise InstallError(f"{skill['path']}: already has a file named {name}")
         with open(os.path.join(copy, name), "w", encoding="utf-8") as f:
@@ -223,6 +230,8 @@ def install(a) -> list[str]:
     try:
         r = v.verify(a.repo, a.manifest, a.bundle, a.cosign or v.pinned_cosign(), a.state_dir,
                      a.expect_release, a.allow_stale, record=not a.dry_run)
+        if r.get("stale_warning"):
+            print(f"install: WARNING: {r['stale_warning']}", file=sys.stderr)
         notes_bytes = v.read_verified(a.repo, r["manifest_files"], "THIRD_PARTY_NOTICES.md")
     except v.Refused as e:
         raise InstallError(f"release does not verify: {e}")
@@ -234,6 +243,14 @@ def install(a) -> list[str]:
             texts[lic] = v.read_verified(repo, r["manifest_files"], f"LICENSES/{lic}.txt").decode("utf-8")
         except (v.Refused, OSError, UnicodeDecodeError) as e:
             raise InstallError(f"licence text for {lic}: {v.shown(e)}")
+    skill_notices: dict[str, str] = {}
+    for s in skills:
+        nrel = f"notices/{s['id']}.txt"
+        if nrel in r["manifest_files"]:
+            try:
+                skill_notices[s["id"]] = v.read_verified(repo, r["manifest_files"], nrel, limit=256 * 1024).decode("utf-8")
+            except (v.Refused, OSError, UnicodeDecodeError) as e:
+                raise InstallError(f"upstream notice for {s['id']}: {v.shown(e)}")
     try:
         copyrights = notices(notes_bytes)
     except UnicodeDecodeError:
@@ -241,12 +258,13 @@ def install(a) -> list[str]:
     source = skillshare_source(a.skillshare) if not a.dry_run or a.skillshare else None
     rec = Record(a.state_dir)
     try:
-        return _install(a, lock, repo, skills, texts, copyrights, source, rec)
+        return _install(a, lock, repo, skills, texts, copyrights, source, rec, skill_notices)
     finally:
         rec.close()
 
 
-def _install(a, lock, repo, skills, texts, copyrights, source, rec) -> list[str]:
+def _install(a, lock, repo, skills, texts, copyrights, source, rec, skill_notices=None) -> list[str]:
+    skill_notices = skill_notices or {}
     done = []
     # Staging inside the 0700, owner-checked state folder: skillshare records this path as the
     # source, and nobody else can re-create it there (Fable S3.3 #1).
@@ -261,7 +279,7 @@ def _install(a, lock, repo, skills, texts, copyrights, source, rec) -> list[str]
                 copy_tree(os.path.join(repo, s["path"]), copy)
                 if ch.tree_hash(copy) != s["content_hash"]:
                     raise InstallError(f"{s['path']}: copy does not match the verified content hash")
-                add_license(s, copy, copyrights, texts)
+                add_license(s, copy, copyrights, texts, notice_text=skill_notices.get(s["id"]))
                 want = digest(copy)
             except (ch.ContentHashError, rm.ManifestError) as e:
                 raise InstallError(f"{s['path']}: {v.shown(e)}")
