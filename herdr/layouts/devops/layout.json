@@ -1,0 +1,65 @@
+{
+  "name": "devops",
+  "description": "DevOps Kit for Herdr (hdk) control console: read-only hdk-state panels alongside a terminal workspace for hdk CLI and agent sessions (S6.4).",
+  "root": {
+    "type": "split",
+    "direction": "horizontal",
+    "ratios": [0.34, 0.66],
+    "children": [
+      {
+        "type": "split",
+        "direction": "vertical",
+        "ratios": [0.45, 0.55],
+        "children": [
+          {
+            "type": "tabs",
+            "active": 0,
+            "tabs": [
+              {
+                "title": "System",
+                "mod": "hdk-state",
+                "props": { "state": "hdk-system.json", "title": "hdk System", "kind": "status" }
+              },
+              {
+                "title": "VPS Sec",
+                "mod": "hdk-state",
+                "props": { "state": "vps-sec.json", "title": "VPS Security", "kind": "status" }
+              },
+              {
+                "title": "Servers",
+                "mod": "hdk-state",
+                "props": { "state": "servers.json", "title": "Servers", "kind": "metric" }
+              }
+            ]
+          },
+          {
+            "type": "tabs",
+            "active": 0,
+            "tabs": [
+              {
+                "title": "CI",
+                "mod": "hdk-state",
+                "props": { "state": "github-actions.json", "title": "GitHub Actions", "kind": "list" }
+              },
+              {
+                "title": "Sentry",
+                "mod": "hdk-state",
+                "props": { "state": "sentry.json", "title": "Sentry", "kind": "list" }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "tabs",
+        "active": 0,
+        "tabs": [
+          {
+            "title": "Ops Terminal",
+            "kind": "terminal"
+          }
+        ]
+      }
+    ]
+  }
+}

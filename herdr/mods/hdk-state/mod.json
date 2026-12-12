@@ -2,6 +2,12 @@
   "place": "none",
   "palette": [
     {
+      "title": "hdk: System Overview (hdk-system)",
+      "command": "tab.new",
+      "args": { "mod": "hdk-state", "props": { "state": "hdk-system.json", "title": "hdk System", "kind": "status" } },
+      "words": "devops hdk system overview doctor secrets"
+    },
+    {
       "title": "hdk: VPS Security (vps-sec)",
       "command": "tab.new",
       "args": { "mod": "hdk-state", "props": { "state": "vps-sec.json", "title": "VPS Security", "kind": "status" } },

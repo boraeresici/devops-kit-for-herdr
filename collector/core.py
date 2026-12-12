@@ -67,7 +67,7 @@ _SECRET_SCRUB = (
 
 MAX_HTTP_BYTES = 2 * 1024 * 1024
 DEFAULT_HTTP_TIMEOUT = 15
-FIRST_PARTY_SOURCES = ("vps_sec", "ssh_host", "github_actions", "sentry")
+FIRST_PARTY_SOURCES = ("hdk_system", "vps_sec", "ssh_host", "github_actions", "sentry")
 
 
 class CollectorError(Exception):

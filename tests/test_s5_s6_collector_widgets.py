@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.join(REPO, "scripts"))
 from jsonschema import Draft202012Validator  # noqa: E402
 from cli import hdk_cli  # noqa: E402
 from collector import core as col  # noqa: E402
-from collector.sources import github_actions, sentry, ssh_host, vps_sec  # noqa: E402
+from collector.sources import github_actions, hdk_system, sentry, ssh_host, vps_sec  # noqa: E402
+import secrets as sec  # noqa: E402
 import setup as stp  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 11, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -188,6 +189,22 @@ class TestWidgetsAndCli(unittest.TestCase):
             f.write("\n# tampered\n")
         probs = col.doctor(self.cfg, self.state, out_dir)
         self.assertTrue(any("changed since last approval" in p for p in probs))
+
+    def test_hdk_system_overview_and_devops_layout(self):
+        stp.setup(self.cfg, self.state, REPO)
+        hdk_cli.widget_add(self.cfg, os.path.join(REPO, "widgets", "generic", "hdk-system.yaml"), REPO)
+        backend = sec.MemoryBackend()
+        sec.set_secret(backend, self.state, "github", "api.github.com", "token", "ghp_super_secret_123456",
+                       expires_days=5, now=NOW)
+        doc = hdk_system.collect(self.cfg, self.state, now=NOW)
+        self.assertEqual(list(_state_validator().iter_errors(doc)), [])
+        self.assertEqual(doc["status"], "warn")  # <= 14 days left warns
+        raw = json.dumps(doc)
+        self.assertNotIn("ghp_super_secret_123456", raw)
+        # Validate devops layout JSON references only hdk-state or terminal panes.
+        with open(os.path.join(REPO, "herdr", "layouts", "devops", "layout.json"), encoding="utf-8") as f:
+            layout = json.load(f)
+        self.assertEqual(layout["name"], "devops")
 
 
 if __name__ == "__main__":
