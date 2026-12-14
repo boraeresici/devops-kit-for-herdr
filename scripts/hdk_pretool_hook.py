@@ -34,7 +34,9 @@ import action_log  # noqa: E402
 BLOCKED_BASH: list[tuple[str, re.Pattern]] = [
     ("destructive_rm", re.compile(r"(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r")),
     ("disk_wipe", re.compile(r"(?i)\b(mkfs(\.[a-z0-9]+)?|wipefs|dd\s+if=)\b")),
-    ("system_power", re.compile(r"(?i)\b(shutdown|reboot|poweroff|halt)\b")),
+    # Command position only (start, after ; & | or sudo/exec): `grep reboot log` is not a reboot.
+    ("system_power", re.compile(
+        r"(?i)(?:^|[;&|(]|\bsudo\b(?:\s+-\S+)*|\bexec\b|\bsystemctl\b)\s*(shutdown|reboot|poweroff|halt)\b")),
     ("sql_destructive", re.compile(r"(?i)\b(drop\s+(table|database|schema)|truncate\s+table)\b")),
     ("git_force_push", re.compile(r"(?i)\bgit\s+push\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b)")),
     ("infra_destroy", re.compile(r"(?i)\b(terraform|tofu)\s+destroy\b|\bkubectl\s+delete\b|\bhelm\s+uninstall\b")),
@@ -42,7 +44,11 @@ BLOCKED_BASH: list[tuple[str, re.Pattern]] = [
     ("firewall_disable", re.compile(r"(?i)\bufw\s+disable\b|\biptables\s+-F\b")),
     ("keychain_read", re.compile(r"(?i)\bsecurity\s+find-(generic|internet)-password\b|\bsecret-tool\s+lookup\b")),
     ("proc_environ", re.compile(r"(?i)/proc/[0-9]+/environ|\bps\s+[a-z]*e[a-z]*w")),
-    ("ssh_write_identity", re.compile(r"(?i)\bssh\b.*\b(hdk-rw|ops-agent)@")),
+    # Write / admin identities (D1). ops-admin = herdr-vps-stack break-glass root path (V3); it also
+    # covers `ansible-playbook -u ops-admin` and `-e ansible_user=ops-admin`.
+    ("ssh_write_identity", re.compile(
+        r"(?i)\b(ssh|scp|sftp|rsync)\b.*\b(hdk-rw|ops-agent|ops-admin)@"
+        r"|\bansible(-playbook)?\b.*(\s-u\s*|--user[=\s]|ansible_user=)(ops-admin|ops-agent|root)\b")),
     ("secret_file_read", re.compile(r"(?i)(~/.ssh/id_|/\.ssh/id_|~/.config/sops|/\.config/sops|secrets\.enc\.yaml|AGE-SECRET-KEY)")),
 ]
 
@@ -112,6 +118,7 @@ def main(argv: list[str] | None = None, *, stdin=None, state_dir: str | None = N
     except ValueError:
         # Fail closed on malformed hook input.
         print(json.dumps({"decision": "block", "reason": "hdk guardrail: invalid hook JSON"}))
+        print("hdk guardrail: invalid hook JSON", file=sys.stderr)
         return 2
 
     tool = str(payload.get("tool_name") or "unknown")
@@ -124,6 +131,8 @@ def main(argv: list[str] | None = None, *, stdin=None, state_dir: str | None = N
 
     if not allowed:
         print(json.dumps({"decision": "block", "reason": reason}))
+        # Claude Code reads the reason for an exit-2 block from stderr; stdout JSON is ignored there.
+        print(reason, file=sys.stderr)
         return 2
     return 0
 

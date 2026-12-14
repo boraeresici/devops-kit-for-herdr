@@ -17,11 +17,14 @@ SSH_HOST_RE = core.re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 def _ssh_cmd(ssh_host: str, command: str, timeout: int = 10) -> str:
     if not SSH_HOST_RE.fullmatch(ssh_host):
         raise core.CollectorError(f"invalid ssh_host: {ssh_host!r}")
-    r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-         "-o", "ForwardAgent=no", "-o", f"ConnectTimeout={timeout}", "--", ssh_host, command],
-        capture_output=True, text=True, timeout=timeout + 5,
-    )
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+             "-o", "ForwardAgent=no", "-o", f"ConnectTimeout={timeout}", "--", ssh_host, command],
+            capture_output=True, text=True, timeout=timeout + 5,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise core.UnreachableError(f"ssh {ssh_host} {command} failed: {type(e).__name__}")
     if r.returncode != 0:
         raise core.UnreachableError(f"ssh {ssh_host} {command} exited {r.returncode}")
     return r.stdout.strip()
@@ -31,7 +34,10 @@ def parse_root_disk_pct(df_out: str) -> int | None:
     for line in df_out.splitlines()[1:]:
         parts = line.split()
         if len(parts) >= 6 and parts[5] == "/":
-            return int(parts[4].rstrip("%"))
+            try:
+                return max(0, min(100, int(parts[4].rstrip("%"))))
+            except ValueError:
+                return None
     return None
 
 
@@ -41,8 +47,12 @@ def collect(inventory: dict, *, runner=_ssh_cmd, now: dt.datetime | None = None)
     envs = inventory.get("environments") if isinstance(inventory.get("environments"), list) else []
     checked = 0
     for env in envs:
+        if not isinstance(env, dict):
+            continue
         ename = str(env.get("name") or "default")
-        for srv in env.get("servers") or []:
+        for srv in (env.get("servers") if isinstance(env.get("servers"), list) else []):
+            if not isinstance(srv, dict):
+                continue
             ssh_host = str(srv.get("ssh_host") or "")
             name = str(srv.get("name") or ssh_host)
             if not ssh_host:
@@ -78,6 +88,10 @@ def collect(inventory: dict, *, runner=_ssh_cmd, now: dt.datetime | None = None)
             except core.CollectorError as e:
                 worst = "error"
                 items.append({"id": f"{name}:unreachable", "title": f"{name} · {e}", "status": "error", "env": ename})
+            except Exception as e:  # one broken host must not blank the whole panel
+                worst = "error"
+                items.append({"id": f"{name}:unreachable", "status": "error", "env": ename,
+                              "title": f"{name} · host output rejected ({type(e).__name__})"})
     if checked == 0:
         return core.build_state("servers", "unknown", [], message="No servers configured in inventory.yaml", now=now)
     return core.build_state("servers", worst, items, stale_after_seconds=300, now=now)

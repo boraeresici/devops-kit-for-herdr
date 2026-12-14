@@ -45,6 +45,7 @@ def collect(inventory: dict, *, token: str | None = None, http_get=core.http_get
 
     items: list[dict] = []
     worst = "ok"
+    failed = 0
     for repo in repos[:20]:
         url = f"https://api.github.com/repos/{repo}/actions/runs?per_page=5"
         try:
@@ -53,7 +54,11 @@ def collect(inventory: dict, *, token: str | None = None, http_get=core.http_get
             return core.build_state("github-actions", "auth_expired", items,
                                     message="GitHub token rejected or expired (rotate with scripts/secrets)", now=now)
         except core.UnreachableError as e:
-            return core.build_state("github-actions", "unreachable", items, message=str(e), now=now)
+            # One missing or renamed repo (404) must not hide the others.
+            failed += 1
+            worst = "error"
+            items.append({"id": f"{repo}:unreachable", "title": f"{repo} · {e}", "status": "error"})
+            continue
 
         runs = data.get("workflow_runs") if isinstance(data, dict) else []
         for run in (runs or [])[:5]:
@@ -74,6 +79,9 @@ def collect(inventory: dict, *, token: str | None = None, http_get=core.http_get
                 "time": run.get("updated_at") if isinstance(run.get("updated_at"), str) else None,
                 "link": core.clean_link(run.get("html_url"), {"github.com"}),
             })
+    if failed and failed == len(repos[:20]):
+        return core.build_state("github-actions", "unreachable", items,
+                                message="No configured repository could be reached", now=now)
     return core.build_state("github-actions", worst, items, stale_after_seconds=300, now=now)
 
 

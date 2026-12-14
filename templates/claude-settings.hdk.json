@@ -19,7 +19,11 @@
       "Bash(git push --force*)",
       "Bash(git push -f*)",
       "Bash(ssh *hdk-rw@*)",
-      "Bash(ssh *ops-agent@*)"
+      "Bash(ssh *ops-agent@*)",
+      "Bash(ssh *ops-admin@*)",
+      "Bash(scp *ops-admin@*)",
+      "Bash(rsync *ops-admin@*)",
+      "Bash(ansible-playbook *ops-admin*)"
     ]
   },
   "hooks": {
