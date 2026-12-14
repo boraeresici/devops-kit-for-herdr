@@ -14,6 +14,18 @@ Host app-vps-prod-ro
     StrictHostKeyChecking yes
     BatchMode yes
 
+# 3. Break-glass admin (herdr-vps-stack `ops-admin`, V3): full sudo behind sudo password.
+#    Separate hardware key from the write identity; authorized_keys has `verify-required`.
+#    Agents must never use this host alias (hdk hook + deny rules block `ssh ...ops-admin@`).
+# Host app-vps-prod-admin
+#     HostName app-vps-prod
+#     User ops-admin
+#     IdentityFile ~/.ssh/id_ed25519_sk_admin
+#     IdentitiesOnly yes
+#     AddKeysToAgent no
+#     ForwardAgent no
+#     StrictHostKeyChecking yes
+
 # 2. Hardware-backed write identity (human-approved prod actions only, D1)
 # Generate with: ssh-keygen -t ed25519-sk -O resident -O verify-required -f ~/.ssh/id_ed25519_sk_prod
 # NEVER add this key to ssh-agent; every prod write requires physical touch + PIN.

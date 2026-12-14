@@ -164,5 +164,54 @@ class TestPretoolHookAndActionLog(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["decision"], "block")
 
 
+class TestReviewRegressions(unittest.TestCase):
+    def test_power_words_block_only_in_command_position(self):
+        def ev(cmd):
+            return hook.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}})[0]
+        for cmd in ("git log --grep reboot", "grep -r shutdown docs/", "cat notes/halt.md"):
+            self.assertTrue(ev(cmd), cmd)
+        for cmd in ("reboot", "sudo reboot", "sudo -n shutdown -h now", "ls && poweroff", "systemctl reboot", "true; halt"):
+            self.assertFalse(ev(cmd), cmd)
+
+    def test_admin_identity_is_blocked_for_agents(self):
+        def ev(cmd):
+            return hook.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}})[0]
+        for cmd in ("ssh ops-admin@app-vps-prod", "scp f ops-admin@h:/tmp/", "rsync -a x ops-admin@h:/x",
+                    "ansible-playbook -u ops-admin site.yml", "ansible-playbook site.yml -e ansible_user=ops-admin",
+                    "ansible all --user=root -m ping"):
+            self.assertFalse(ev(cmd), cmd)
+        for cmd in ("ssh sec-auditor@app-vps-prod vps-sec-state", "grep ops-admin docs/OPERATIONS.md"):
+            self.assertTrue(ev(cmd), cmd)
+
+    def test_block_reason_goes_to_stderr_for_claude_code(self):
+        out, err = io.StringIO(), io.StringIO()
+        real = sys.stdout, sys.stderr
+        tmp = tempfile.mkdtemp(prefix="hdk-hook-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        try:
+            sys.stdout, sys.stderr = out, err
+            rc = hook.main(stdin=io.StringIO(json.dumps(
+                {"tool_name": "Bash", "tool_input": {"command": "git push --force origin main"}})), state_dir=tmp)
+        finally:
+            sys.stdout, sys.stderr = real
+        self.assertEqual(rc, 2)
+        self.assertIn("git_force_push", err.getvalue())
+
+    def test_keychain_hex_looking_secret_is_not_decoded(self):
+        import subprocess
+        b = sec.MacOSKeychainBackend()
+        real = subprocess.run
+
+        def fake(stdout):
+            return lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=stdout + "\n", stderr="")
+        try:
+            sec.subprocess.run = fake("41424344")            # a token that is itself hex ("ABCD" if decoded)
+            self.assertEqual(b.get("github", "api.github.com", "token"), "41424344")
+            sec.subprocess.run = fake("c3a7c3b6")            # real hex output: non-ASCII password
+            self.assertEqual(b.get("github", "api.github.com", "token"), "\u00e7\u00f6")
+        finally:
+            sec.subprocess.run = real
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,11 @@ The real production boundary lives **on the server**:
   (`templates/ssh/hdk-ro-collector.sh`), zero write sudo, never in the `docker` group.
 - **Write (`hdk-rw` / `ops-agent` in `herdr-vps-stack`):** separate `ed25519-sk` hardware key
   (`touch` + `verify-required`), never loaded into `ssh-agent` (`AddKeysToAgent no`).
+- **Break-glass admin (optional, e.g. `ops-admin`):** the only root path for configuration
+  management. Hardware key with `verify-required` in `authorized_keys`, sudo **with a password**
+  (no `NOPASSWD`, `timestamp_timeout=0`), and SSH accepted only from the operator's VPN address.
+  The sudo password matters even with a hardware key: SSH connection sharing (`ControlPersist`)
+  lets any local process reuse an open, already-touched connection for a while.
 
 ## 5. Agent Action Log (S4.5)
 

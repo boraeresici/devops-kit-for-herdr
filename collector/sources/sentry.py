@@ -20,6 +20,11 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ALLOWED_HOSTS = {"sentry.io"}
 
 
+def _issue_link(raw, org: str) -> str | None:
+    """Sentry permalinks are https://<org>.sentry.io/...; only this org's host or sentry.io pass."""
+    return core.clean_link(raw, {"sentry.io", f"{org}.sentry.io"})
+
+
 def collect(inventory: dict, *, token: str | None = None, http_get=core.http_get_json,
             now: dt.datetime | None = None) -> dict:
     cfg = (inventory.get("sources") or {}).get("sentry") or {}
@@ -62,7 +67,7 @@ def collect(inventory: dict, *, token: str | None = None, http_get=core.http_get
                 "value": int(count) if isinstance(count, (int, str)) and str(count).isdigit() else 1,
                 "unit": "events",
                 "time": issue.get("lastSeen") if isinstance(issue.get("lastSeen"), str) else None,
-                "link": core.clean_link(issue.get("permalink"), ALLOWED_HOSTS),
+                "link": _issue_link(issue.get("permalink"), org),
             })
     return core.build_state("sentry", worst, items, stale_after_seconds=300, now=now)
 

@@ -13,6 +13,9 @@ local/
 .env.*
 !.env.example
 
+# Oturum devir notları (yerel yollar içerir; yayımlanmaz)
+docs/sessions/
+
 # Araç çıktıları
 .DS_Store
 __pycache__/

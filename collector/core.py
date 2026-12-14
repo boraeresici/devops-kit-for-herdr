@@ -45,6 +45,10 @@ LINK_RE = re.compile(
     r"(:[0-9]{1,5})?(/[A-Za-z0-9._~%!$&'()*+,;=:@/?#-]{0,400})?$",
     re.I,
 )
+TIME_RE = re.compile(
+    r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?"
+    r"(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$"
+)  # same as herdr/mods/hdk-state/validate.js DATE: a bad `time` would make the widget reject the file
 VALID_FILE_STATUS = ("ok", "warn", "error", "unknown", "auth_expired", "unreachable")
 VALID_ITEM_STATUS = ("ok", "warn", "error", "unknown")
 
@@ -158,7 +162,7 @@ def build_state(source: str, status: str, items: list[dict], *, message: str | N
                 entry["value"] = clean_text(str(val), 60)
         if "unit" in it and it["unit"]:
             entry["unit"] = clean_text(str(it["unit"]), 20)
-        if "time" in it and isinstance(it["time"], str):
+        if isinstance(it.get("time"), str) and TIME_RE.fullmatch(it["time"]):
             entry["time"] = it["time"]
         if "link" in it and it["link"]:
             lk = clean_link(it["link"])
@@ -299,8 +303,8 @@ def run_source_isolated(source: str, config_dir: str, app_state_dir: str, state_
                                       "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
                                       "SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_AUTH_SOCK")
            if k in os.environ}
-    env["PYTHONPATH"] = REPO_ROOT
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # The child runs with -E (PYTHON* ignored), so the package is found through cwd, which
+    # `-m` puts first on sys.path. Without cwd this only worked when started from the repo root.
     cmd = [
         sys.executable, "-E", "-B", "-m", f"collector.sources.{source}",
         "--config-dir", config_dir,
@@ -308,7 +312,7 @@ def run_source_isolated(source: str, config_dir: str, app_state_dir: str, state_
         "--out-dir", state_out_dir,
     ]
     try:
-        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, env=env, cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"{source}: failed ({type(e).__name__})"
     if r.returncode != 0:
@@ -381,13 +385,18 @@ def main(argv: list[str]) -> int:
         print("doctor: OK")
         return 0
 
+    srcs = [s.strip() for s in a.sources.split(",") if s.strip()]
     try:
         check_inventory_approval(a.config_dir, a.app_state_dir)
     except CollectorError as e:
         print(f"collector: REFUSED: {e}", file=sys.stderr)
+        # hdk_system reads no inventory hosts and makes no connection; run it so the panel
+        # shows "inventory unapproved" instead of silently going stale.
+        if "hdk_system" in srcs:
+            ok, msg = run_source_isolated("hdk_system", a.config_dir, a.app_state_dir, out_dir)
+            print(f"collector: {msg}", file=sys.stdout if ok else sys.stderr)
         return 1
 
-    srcs = [s.strip() for s in a.sources.split(",") if s.strip()]
     if a.cmd == "run-once":
         rc = 0
         for s in srcs:

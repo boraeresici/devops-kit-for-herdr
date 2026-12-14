@@ -116,13 +116,16 @@ class MacOSKeychainBackend(Backend):
         if r.returncode != 0:
             raise SecretError(f"secret not found in macOS Keychain: {meta_key(source, host, name)}")
         raw = r.stdout.rstrip("\r\n")
-        # `security -w` returns hex if stored with -X and non-ASCII, or plain UTF-8 otherwise.
+        # `security -w` prints the password as-is when it is printable ASCII and as hex only
+        # when it is not. So hex output that decodes to printable ASCII is not an encoding: it is
+        # a secret that happens to be a hex string (many API tokens are) and is returned unchanged.
         if re.fullmatch(r"[0-9a-fA-F]+", raw) and len(raw) % 2 == 0:
             try:
                 decoded = bytes.fromhex(raw).decode("utf-8")
-                return decoded
             except ValueError:
-                pass
+                return raw
+            if not all(" " <= c <= "~" for c in decoded):
+                return decoded
         return raw
 
     def delete(self, source: str, host: str, name: str) -> None:

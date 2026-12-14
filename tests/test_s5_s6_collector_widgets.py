@@ -207,5 +207,96 @@ class TestWidgetsAndCli(unittest.TestCase):
         self.assertEqual(layout["name"], "devops")
 
 
+class TestVpsSecBridgeContract(unittest.TestCase):
+    """Regression tests against the real herdr-vps-stack vps-sec vocabulary
+    (schemas/vps-sec-state.schema.json there): blocked/skipped/failed, alerts[].summary."""
+
+    INV = {"environments": [{"name": "prod", "servers": [{"name": "prod-1", "ssh_host": "prod-1"}]}]}
+
+    def _payload(self, **over):
+        doc = {
+            "schema_version": 1, "node": "app-vps-prod", "generated_at": "2026-12-11T11:58:00Z",
+            "ttl_seconds": 600, "overall_status": "blocked",
+            "checks": {
+                "public_ports": {"status": "blocked", "unexpected_listeners": 2},
+                "ufw_and_docker_user": {"status": "blocked", "ufw_active": False, "docker_user_guarded": False},
+                "ssh_hardening": {"status": "ok", "root_public_login": False},
+                "os_security_updates": {"status": "ok", "pending_security_packages": 0},
+                "dms_heartbeat": {"status": "skipped", "last_ping_at": None},
+            },
+            "alerts": [{"code": "UFW_DISABLED", "severity": "blocked", "summary": "UFW etkin degil"}],
+        }
+        doc.update(over)
+        return doc
+
+    def test_blocked_is_error_and_alert_summary_is_shown(self):
+        doc = vps_sec.collect(self.INV, fetcher=lambda h: self._payload(), now=NOW)
+        self.assertEqual(doc["status"], "error")
+        by_id = {i["id"]: i for i in doc["items"]}
+        self.assertEqual(by_id["prod-1:ports"]["status"], "error")
+        self.assertEqual(by_id["prod-1:firewall"]["status"], "error")
+        self.assertIn("UFW etkin degil", by_id["prod-1:alert-0"]["title"])
+        self.assertNotIn("None", by_id["prod-1:alert-0"]["title"])
+        self.assertEqual(list(_state_validator().iter_errors(doc)), [])
+
+    def test_skipped_dms_alone_does_not_degrade_an_ok_node(self):
+        p = self._payload(overall_status="ok", alerts=[])
+        p["checks"]["public_ports"] = {"status": "ok", "unexpected_listeners": 0}
+        p["checks"]["ufw_and_docker_user"] = {"status": "ok", "ufw_active": True, "docker_user_guarded": True}
+        self.assertEqual(vps_sec.collect(self.INV, fetcher=lambda h: p, now=NOW)["status"], "ok")
+
+    def test_remote_ttl_cannot_defeat_staleness_or_crash_the_source(self):
+        old = self._payload(overall_status="ok", alerts=[], generated_at="2020-01-01T00:00:00Z", ttl_seconds=10**9)
+        st, _ = vps_sec.parse_vps_sec("prod-1", "prod", old, now=NOW)
+        self.assertNotEqual(st, "ok")
+        for bad in ("x", None, [], 1e400, True):
+            doc = vps_sec.collect(self.INV, fetcher=lambda h, b=bad: self._payload(ttl_seconds=b), now=NOW)
+            self.assertEqual(doc["status"], "error")  # still the blocked payload, not a crash
+
+    def test_hostile_payload_shapes_become_one_error_item(self):
+        for bad in ({"checks": {"public_ports": {"unexpected_listeners": {}}}, "alerts": "x"},
+                    {"alerts": [None, 3, {"summary": ["a"]}]}):
+            doc = vps_sec.collect(self.INV, fetcher=lambda h, b=bad: b, now=NOW)
+            self.assertIn(doc["status"], ("error", "unknown", "warn"))
+            self.assertEqual(list(_state_validator().iter_errors(doc)), [])
+
+        def boom(host):
+            raise RuntimeError("unexpected")
+        doc = vps_sec.collect(self.INV, fetcher=boom, now=NOW)
+        self.assertEqual(doc["status"], "error")
+
+    def test_remote_node_name_cannot_impersonate_another_server(self):
+        doc = vps_sec.collect(self.INV, fetcher=lambda h: self._payload(node="other-server"), now=NOW)
+        self.assertTrue(all(i["id"].startswith("prod-1:") for i in doc["items"]))
+
+    def test_ssh_host_timeout_and_bad_df_do_not_crash(self):
+        import subprocess
+
+        def hang(host, cmd):
+            raise subprocess.TimeoutExpired("ssh", 15)
+        doc = ssh_host.collect(self.INV, runner=hang, now=NOW)
+        self.assertEqual(doc["status"], "error")
+        self.assertIsNone(ssh_host.parse_root_disk_pct("h\n/dev/vda1 1 1 1 n/a /\n"))
+
+    def test_isolated_child_runs_from_any_working_directory(self):
+        tmp = tempfile.mkdtemp(prefix="hdk-cwd-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cfg, st = os.path.join(tmp, "config"), os.path.join(tmp, "state")
+        stp.setup(cfg, st, REPO)
+        old = os.getcwd()
+        os.chdir(tmp)
+        try:
+            ok, msg = col.run_source_isolated("hdk_system", cfg, st, os.path.join(cfg, "state"))
+        finally:
+            os.chdir(old)
+        self.assertTrue(ok, msg)
+
+    def test_bad_time_is_dropped_not_written(self):
+        doc = col.build_state("x-src", "ok", [{"id": "a", "title": "t", "status": "ok", "time": "yesterday"},
+                                              {"id": "b", "title": "t", "status": "ok", "time": "2026-12-11T11:55:00Z"}], now=NOW)
+        self.assertNotIn("time", doc["items"][0])
+        self.assertIn("time", doc["items"][1])
+
+
 if __name__ == "__main__":
     unittest.main()
